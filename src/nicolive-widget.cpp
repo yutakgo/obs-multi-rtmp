@@ -505,9 +505,9 @@ private:
         programId_ = pr.programId;
         title_ = pr.title;
         if (pr.status == "onAir" || pr.status == "test")
-            NicoliveCommentsSetProgram(pr.programId, pr.viewUri);
+            NicoliveCommentsSetProgram(pr.programId, pr.viewUri, session_);
         else
-            NicoliveCommentsSetProgram(std::string(), std::string());
+            NicoliveCommentsSetProgram(std::string(), std::string(), std::string());
         status_ = pr.status;
         beginAt_ = pr.beginAt;
         endAt_ = pr.endAt;
@@ -573,7 +573,7 @@ private:
 
         if (value.empty()) {
             DeleteSession();
-            NicoliveCommentsSetProgram(std::string(), std::string());
+            NicoliveCommentsSetProgram(std::string(), std::string(), std::string());
             session_.clear();
             programId_.clear();
             status_.clear();
