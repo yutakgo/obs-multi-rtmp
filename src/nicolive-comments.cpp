@@ -426,7 +426,7 @@ void RunNdgr(std::shared_ptr<NdgrSession> s, std::string viewUri)
             std::string why = !r.error.empty() ? r.error : "HTTP " + std::to_string(r.status);
             EmitStatus(s->gen, U("コメントサーバーとの接続が切れました。再接続します…（") +
                                    QString::fromStdString(why) + U("）"));
-            SleepWhile(s->stop, std::min(failures * 3, 30));
+            SleepWhile(s->stop, (std::min)(failures * 3, 30));
             next.clear();
             continue;
         }
