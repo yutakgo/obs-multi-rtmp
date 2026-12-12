@@ -628,7 +628,7 @@ bool obs_module_load()
 
     auto commentDock = CreateNicoliveCommentDock();
     commentDock->setObjectName("obs-multi-rtmp-nicolive-comments");
-    if (!obs_frontend_add_dock_by_id("obs-multi-rtmp-nicolive-comments", "ニコ生コメント", commentDock))
+    if (!obs_frontend_add_dock_by_id("obs-multi-rtmp-nicolive-comments", "コメント", commentDock))
         delete commentDock;
 
     obs_hotkey_register_frontend(
