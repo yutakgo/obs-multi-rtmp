@@ -6,6 +6,7 @@
 #include <unordered_map>
 
 #include "push-widget.h"
+#include "nicolive-widget.h"
 #include "edit-targets-dialog.h"
 #include "plugin-support.h"
 
@@ -218,6 +219,9 @@ public:
         allBtnLayout->addWidget(stopAllButton);
         allBtnContainer->setLayout(allBtnLayout);
         layout_->addWidget(allBtnContainer);
+
+        // niconico live: auto extension / next program
+        layout_->addWidget(CreateNicoliveWidget(container_));
 
         QObject::connect(startAllButton, &QPushButton::clicked, [this]() {
             for (auto x : GetAllPushWidgets())
