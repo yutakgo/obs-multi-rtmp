@@ -6,12 +6,16 @@
 
 #include <QBoxLayout>
 #include <QDoubleSpinBox>
+#include <QDesktopServices>
+#include <QInputDialog>
 #include <QLineEdit>
+#include <QUrl>
 #include <QPlainTextEdit>
 #include <QGraphicsDropShadowEffect>
 #include <QPointer>
 #include <QRegularExpression>
 #include <QScrollBar>
+#include <QStringList>
 
 #include <algorithm>
 #include <atomic>
@@ -83,6 +87,8 @@ struct CommentSettings {
     double volume = 1.0;
     bool readOperator = false;
     std::string twitchChannel;
+    std::string twitchClientId;
+    int postTarget = 0; // 0=ニコ生 1=Twitch 2=両方
 };
 
 CommentSettings LoadSettings()
@@ -99,6 +105,8 @@ CommentSettings LoadSettings()
             s.volume = j.value("volume", 1.0);
             s.readOperator = j.value("readOperator", false);
             s.twitchChannel = j.value("twitchChannel", "");
+            s.twitchClientId = j.value("twitchClientId", "");
+            s.postTarget = j.value("postTarget", 0);
         }
     }
     return s;
@@ -107,7 +115,8 @@ CommentSettings LoadSettings()
 void SaveSettings(const CommentSettings& s)
 {
     EnsureConfigDir();
-    std::string text = json{{"readAloud", s.readAloud}, {"speaker", s.speaker}, {"speed", s.speed}, {"volume", s.volume}, {"readOperator", s.readOperator}, {"twitchChannel", s.twitchChannel}}.dump(2);
+    std::string text = json{{"readAloud", s.readAloud}, {"speaker", s.speaker}, {"speed", s.speed}, {"volume", s.volume}, {"readOperator", s.readOperator}, {"twitchChannel", s.twitchChannel},
+                            {"twitchClientId", s.twitchClientId}, {"postTarget", s.postTarget}}.dump(2);
     os_quick_write_utf8_file(ConfigFilePath(kSettingsFile).c_str(), text.c_str(), text.size(), false);
 }
 
@@ -236,6 +245,7 @@ struct Comment {
     enum class Platform { Nico, Twitch };
     Kind kind = Kind::Chat;
     Platform platform = Platform::Nico;
+    bool self = false; // 自分が送ったもの
     int no = 0;
     std::string name;
     std::string user;
@@ -573,10 +583,118 @@ private:
     bool started_ = false;
 };
 
-// ---- Twitch チャット（匿名で読むだけ。IRC over WebSocket） ----
+// ---- Twitch チャット（IRC over WebSocket。ログインしていれば投稿もできる） ----
+
+struct TwitchAuth {
+    std::string clientId;
+    std::string access;
+    std::string refresh;
+    std::string login;
+};
+
+const char* kTwitchTokenFile = "twitch-token.bin";
+std::mutex g_authMutex;
+TwitchAuth g_auth;
+
+TwitchAuth GetAuth()
+{
+    std::lock_guard<std::mutex> lock(g_authMutex);
+    return g_auth;
+}
+
+void SetAuth(const TwitchAuth& a)
+{
+    std::lock_guard<std::mutex> lock(g_authMutex);
+    g_auth = a;
+}
+
+void SaveAuthTokens(const TwitchAuth& a)
+{
+    EnsureConfigDir();
+    std::string text = json{{"access", a.access}, {"refresh", a.refresh}, {"login", a.login}}.dump();
+    nicolive::SaveProtectedFile(ConfigFilePath(kTwitchTokenFile), text);
+}
+
+void LoadAuthTokens(TwitchAuth& a)
+{
+    auto j = json::parse(nicolive::LoadProtectedFile(ConfigFilePath(kTwitchTokenFile)), nullptr, false);
+    if (!j.is_object())
+        return;
+    a.access = j.value("access", "");
+    a.refresh = j.value("refresh", "");
+    a.login = j.value("login", "");
+}
+
+void DeleteAuthTokens()
+{
+    os_unlink(ConfigFilePath(kTwitchTokenFile).c_str());
+}
+
+nicolive::HttpResult PostForm(const std::string& url, const std::string& form)
+{
+    nicolive::HttpOptions o;
+    o.method = "POST";
+    o.headers = {{"Content-Type", "application/x-www-form-urlencoded"}};
+    o.body = &form;
+    return nicolive::HttpFetch(url, o);
+}
+
+bool ValidateToken(const std::string& access, std::string& login, int& status)
+{
+    nicolive::HttpOptions o;
+    o.headers = {{"Authorization", "OAuth " + access}};
+    auto r = nicolive::HttpFetch("https://id.twitch.tv/oauth2/validate", o);
+    status = r.status;
+    if (r.status != 200)
+        return false;
+    auto j = json::parse(r.body, nullptr, false);
+    if (!j.is_object())
+        return false;
+    login = j.value("login", "");
+    return !login.empty();
+}
+
+bool RefreshToken(TwitchAuth& a)
+{
+    auto r = PostForm("https://id.twitch.tv/oauth2/token",
+                      "grant_type=refresh_token&refresh_token=" + nicolive::UrlEncode(a.refresh) +
+                          "&client_id=" + nicolive::UrlEncode(a.clientId));
+    if (r.status != 200)
+        return false;
+    auto j = json::parse(r.body, nullptr, false);
+    if (!j.is_object() || !j.contains("access_token"))
+        return false;
+    a.access = j.value("access_token", "");
+    a.refresh = j.value("refresh_token", a.refresh);
+    return !a.access.empty();
+}
+
+// トークンを確かめて、期限切れなら更新する。使えるなら true
+bool EnsureTwitchAuth(TwitchAuth& a, std::string& error)
+{
+    std::string login;
+    int status = 0;
+    if (ValidateToken(a.access, login, status)) {
+        a.login = login;
+        return true;
+    }
+    if (status == 401 && !a.refresh.empty() && !a.clientId.empty() && RefreshToken(a) &&
+        ValidateToken(a.access, login, status)) {
+        a.login = login;
+        SaveAuthTokens(a);
+        SetAuth(a);
+        return true;
+    }
+    error = status == 401 ? "ログインの期限が切れました。ログインし直してください" : "HTTP " + std::to_string(status);
+    return false;
+}
 
 struct TwitchSession {
     std::atomic<bool> stop{false};
+    std::atomic<bool> authed{false};
+    std::atomic<bool> authFailed{false};
+    std::string channel;
+    std::string login;
     int gen = 0;
 #ifdef _WIN32
     std::mutex mutex;
@@ -657,9 +775,19 @@ void HandleIrcLine(const std::shared_ptr<TwitchSession>& s, const std::string& l
     }
     size_t sp = rest.find(' ');
     std::string command = rest.substr(0, sp);
+    if (command == "NOTICE" && line.find("authentication failed") != std::string::npos) {
+        s->authFailed = true;
+        return;
+    }
     if (command == "JOIN" && !joined) {
         joined = true;
-        EmitTwitchStatus(s->gen, U("Twitch：コメントを受信中"));
+        if (!s->login.empty()) {
+            s->authed = true;
+            EmitTwitchStatus(s->gen, U("Twitch：コメントを受信中（") + QString::fromStdString(s->login) +
+                                         U(" でログイン中）"));
+        } else {
+            EmitTwitchStatus(s->gen, U("Twitch：コメントを受信中（読むだけ）"));
+        }
         return;
     }
     if (command != "PRIVMSG" || sp == std::string::npos)
@@ -692,7 +820,14 @@ bool WsSend(HINTERNET ws, const std::string& text)
 }
 
 // 1 回つないで、切れるまで受信する。受信まで行けたら true
-bool TwitchConnectOnce(const std::shared_ptr<TwitchSession>& s, const std::string& channel, std::string& error)
+bool WsSendLocked(const std::shared_ptr<TwitchSession>& s, const std::string& text)
+{
+    std::lock_guard<std::mutex> lock(s->mutex);
+    return s->ws && WsSend(s->ws, text);
+}
+
+bool TwitchConnectOnce(const std::shared_ptr<TwitchSession>& s, const std::string& channel,
+                       const TwitchAuth& auth, std::string& error)
 {
     HINTERNET hs = WinHttpOpen(L"obs-multi-rtmp-twitch/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                                WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
@@ -727,10 +862,15 @@ bool TwitchConnectOnce(const std::shared_ptr<TwitchSession>& s, const std::strin
             }
         }
         if (ws) {
-            int n = 10000 + (int)(GetTickCount() % 80000);
-            WsSend(ws, "CAP REQ :twitch.tv/tags\r\n");
-            WsSend(ws, "NICK justinfan" + std::to_string(n) + "\r\n");
-            WsSend(ws, "JOIN #" + channel + "\r\n");
+            WsSendLocked(s, "CAP REQ :twitch.tv/tags\r\n");
+            if (!s->login.empty()) {
+                WsSendLocked(s, "PASS oauth:" + auth.access + "\r\n");
+                WsSendLocked(s, "NICK " + s->login + "\r\n");
+            } else {
+                int n = 10000 + (int)(GetTickCount() % 80000);
+                WsSendLocked(s, "NICK justinfan" + std::to_string(n) + "\r\n");
+            }
+            WsSendLocked(s, "JOIN #" + channel + "\r\n");
 
             std::string pending;
             std::vector<char> buf(16384);
@@ -759,13 +899,18 @@ bool TwitchConnectOnce(const std::shared_ptr<TwitchSession>& s, const std::strin
                     std::string reply;
                     HandleIrcLine(s, pending.substr(pos, eol - pos), reply, joined);
                     if (!reply.empty())
-                        WsSend(ws, reply);
+                        WsSendLocked(s, reply);
                     pos = eol + 2;
                 }
                 pending.erase(0, pos);
                 if (joined)
                     received = true;
+                if (s->authFailed) {
+                    error = "login failed";
+                    break;
+                }
             }
+            s->authed = false;
             std::lock_guard<std::mutex> lock(s->mutex);
             if (s->ws) {
                 WinHttpCloseHandle(s->ws);
@@ -779,7 +924,8 @@ bool TwitchConnectOnce(const std::shared_ptr<TwitchSession>& s, const std::strin
     return received;
 }
 #else
-bool TwitchConnectOnce(const std::shared_ptr<TwitchSession>&, const std::string&, std::string& error)
+bool TwitchConnectOnce(const std::shared_ptr<TwitchSession>&, const std::string&, const TwitchAuth&,
+                       std::string& error)
 {
     error = "this OS is not supported yet";
     return false;
@@ -791,8 +937,19 @@ void RunTwitch(std::shared_ptr<TwitchSession> s, std::string channel)
     int failures = 0;
     while (!s->stop) {
         EmitTwitchStatus(s->gen, U("Twitch：接続しています…"));
+        TwitchAuth auth = GetAuth();
+        s->login.clear();
+        s->authFailed = false;
+        if (!auth.access.empty()) {
+            std::string authError;
+            if (EnsureTwitchAuth(auth, authError))
+                s->login = auth.login;
+            else
+                EmitTwitchStatus(s->gen, U("Twitch：ログインを確認できませんでした（") +
+                                             QString::fromStdString(authError) + U("）。読むだけで接続します"));
+        }
         std::string error;
-        bool ok = TwitchConnectOnce(s, channel, error);
+        bool ok = TwitchConnectOnce(s, channel, auth, error);
         if (s->stop)
             break;
         failures = ok ? 1 : failures + 1;
@@ -800,6 +957,29 @@ void RunTwitch(std::shared_ptr<TwitchSession> s, std::string channel)
                                      U("）"));
         SleepWhile(s->stop, (std::min)(failures * 3, 30));
     }
+}
+
+// Twitch へコメントを送る（UI スレッドから）
+bool TwitchSend(const std::shared_ptr<TwitchSession>& s, std::string text, std::string& error)
+{
+    if (!s || !s->authed) {
+        error = "Twitch にログインしていません";
+        return false;
+    }
+    for (auto& ch : text) {
+        if (ch == '\r' || ch == '\n')
+            ch = ' ';
+    }
+#ifdef _WIN32
+    if (!WsSendLocked(s, "PRIVMSG #" + s->channel + " :" + text + "\r\n")) {
+        error = "送信に失敗しました";
+        return false;
+    }
+    return true;
+#else
+    error = "this OS is not supported yet";
+    return false;
+#endif
 }
 
 // チャンネル名を整える（URL を貼られても大丈夫なように）
@@ -915,7 +1095,8 @@ public:
         auto testBtn = new QPushButton(U("試し読み"), this);
         testBtn->setToolTip(U("今の声・速さ・音量で読み上げてみる"));
         row2->addWidget(testBtn);
-        readOperatorBox_ = new QCheckBox(U("放送者コメントも読む"), this);
+        readOperatorBox_ = new QCheckBox(U("自分のコメントも読む"), this);
+        readOperatorBox_->setToolTip(U("放送者コメントや、ここから Twitch に送ったコメントも読み上げます"));
         row2->addWidget(readOperatorBox_);
         row2->addStretch(1);
         layout->addLayout(row2);
@@ -931,6 +1112,8 @@ public:
         twitchEdit_->setPlaceholderText(U("チャンネル名（空なら接続しない）"));
         twitchEdit_->setText(QString::fromStdString(settings_.twitchChannel));
         twitchRow->addWidget(twitchEdit_, 1);
+        twitchLoginBtn_ = new QPushButton(this);
+        twitchRow->addWidget(twitchLoginBtn_);
         layout->addLayout(twitchRow);
 
         twitchStatus_ = new QLabel(this);
@@ -945,14 +1128,26 @@ public:
 
         auto postRow = new QHBoxLayout();
         postEdit_ = new QLineEdit(this);
-        postEdit_->setPlaceholderText(U("放送者コメントを送る（Enter で送信）"));
-        postEdit_->setMaxLength(80);
+        postTarget_ = new QComboBox(this);
+        postTarget_->addItem(U("ニコ生"));
+        postTarget_->addItem(U("Twitch"));
+        postTarget_->addItem(U("両方"));
+        postTarget_->setCurrentIndex(settings_.postTarget >= 0 && settings_.postTarget <= 2 ? settings_.postTarget : 0);
+        postTarget_->setToolTip(U("送り先（ニコ生は放送者コメントになります）"));
+        postRow->addWidget(postTarget_);
+        postEdit_->setPlaceholderText(U("コメントを送る（Enter で送信）"));
+        postEdit_->setMaxLength(200);
         postRow->addWidget(postEdit_, 1);
         postBtn_ = new QPushButton(U("送信"), this);
         postRow->addWidget(postBtn_);
         layout->addLayout(postRow);
         connect(postEdit_, &QLineEdit::returnPressed, this, [this]() { Post(); });
         connect(postBtn_, &QPushButton::clicked, this, [this]() { Post(); });
+        connect(postTarget_, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int index) {
+            settings_.postTarget = index;
+            SaveSettings(settings_);
+            UpdatePostEnabled();
+        });
         UpdatePostEnabled();
 
         readBtn_->setChecked(settings_.readAloud);
@@ -992,6 +1187,7 @@ public:
                             settings_.volume);
         });
         connect(refreshBtn, &QPushButton::clicked, this, [this]() { LoadSpeakers(); });
+        connect(twitchLoginBtn_, &QPushButton::clicked, this, [this]() { TwitchLoginOrLogout(); });
         connect(twitchEdit_, &QLineEdit::editingFinished, this, [this]() {
             std::string channel = NormalizeTwitchChannel(twitchEdit_->text());
             twitchEdit_->setText(QString::fromStdString(channel));
@@ -1005,6 +1201,13 @@ public:
         g_dock = this;
         SetStatus(g_programId.empty() ? U("放送中の番組はありません（ニコ生パネルでログイン設定をしてください）")
                                       : U("コメントサーバーに接続しています…"));
+        {
+            TwitchAuth a;
+            a.clientId = settings_.twitchClientId;
+            LoadAuthTokens(a);
+            SetAuth(a);
+        }
+        UpdateTwitchLoginBtn();
         LoadSpeakers();
         StartTwitch();
     }
@@ -1043,8 +1246,9 @@ public:
         }
         Append(tag + line);
 
-        if (settings_.readAloud && (c.kind == Comment::Kind::Chat ||
-                                    (c.kind == Comment::Kind::Operator && settings_.readOperator))) {
+        const bool mine = c.self || c.kind == Comment::Kind::Operator;
+        if (settings_.readAloud && (c.kind == Comment::Kind::Chat || c.kind == Comment::Kind::Operator) &&
+            (!mine || settings_.readOperator)) {
             QString t = ReadText(c);
             if (!t.isEmpty())
                 Tts::Get().Push(t.toStdString(), settings_.speaker, settings_.speed, settings_.volume);
@@ -1088,6 +1292,7 @@ public:
         AppendInfo(U("Twitch #") + QString::fromStdString(settings_.twitchChannel) + U(" のコメントを表示します"));
         auto s = std::make_shared<TwitchSession>();
         s->gen = g_twitchGen;
+        s->channel = settings_.twitchChannel;
         g_twitch = s;
         std::thread(RunTwitch, s, settings_.twitchChannel).detach();
     }
@@ -1096,9 +1301,12 @@ public:
 
     void UpdatePostEnabled()
     {
-        const bool can = !g_programId.empty() && !g_session_cookie.empty() && !posting_;
-        postEdit_->setEnabled(!g_programId.empty() && !g_session_cookie.empty());
-        postBtn_->setEnabled(can);
+        const int target = postTarget_->currentIndex();
+        const bool nico = !g_programId.empty() && !g_session_cookie.empty();
+        const bool twitch = g_twitch && g_twitch->authed;
+        const bool can = target == 0 ? nico : target == 1 ? twitch : (nico || twitch);
+        postEdit_->setEnabled(can);
+        postBtn_->setEnabled(can && !posting_);
     }
 
     void SetTtsError(const QString& text)
@@ -1117,12 +1325,40 @@ private:
     void Post()
     {
         QString text = postEdit_->text().trimmed();
-        if (text.isEmpty() || posting_ || g_programId.empty() || g_session_cookie.empty())
+        if (text.isEmpty() || posting_)
             return;
+        const int target = postTarget_->currentIndex();
+        const bool toNico = (target == 0 || target == 2) && !g_programId.empty() && !g_session_cookie.empty();
+        const bool toTwitch = (target == 1 || target == 2) && g_twitch && g_twitch->authed;
+        if (!toNico && !toTwitch)
+            return;
+
+        QStringList results;
+        if (toTwitch) {
+            std::string error;
+            if (TwitchSend(g_twitch, text.toStdString(), error)) {
+                results << U("Twitch に送りました");
+                Comment c;
+                c.platform = Comment::Platform::Twitch;
+                c.kind = Comment::Kind::Chat;
+                c.self = true;
+                c.name = g_twitch->login;
+                c.content = text.toStdString();
+                AddComment(c); // Twitch は自分の発言が戻ってこないので、ここで表示する
+            } else {
+                results << U("Twitch に送れませんでした（") + QString::fromStdString(error) + U("）");
+            }
+        }
+        postEdit_->clear();
+        if (!toNico) {
+            SetStatus(results.join(U("／")));
+            return;
+        }
+
         posting_ = true;
         UpdatePostEnabled();
         QPointer<CommentDock> self(this);
-        std::thread([self, programId = g_programId, session = g_session_cookie, body = text.toStdString()]() {
+        std::thread([self, results, programId = g_programId, session = g_session_cookie, body = text.toStdString()]() {
             std::string json_body = json{{"text", body}, {"isPermCommand", false}}.dump();
             nicolive::HttpOptions o;
             o.method = "PUT";
@@ -1134,18 +1370,135 @@ private:
             auto r = nicolive::HttpFetch("https://live2.nicovideo.jp/watch/" + programId + "/operator_comment", o);
             bool ok = r.error.empty() && r.status >= 200 && r.status < 300;
             std::string why = !r.error.empty() ? r.error : "HTTP " + std::to_string(r.status);
-            GetGlobalService().RunInUIThread([self, ok, why]() {
+            GetGlobalService().RunInUIThread([self, results, ok, why]() {
                 if (!self)
                     return;
                 self->posting_ = false;
-                if (ok) {
-                    self->postEdit_->clear();
-                    self->SetStatus(U("放送者コメントを送りました"));
-                } else {
-                    self->SetStatus(U("放送者コメントを送れませんでした（") + QString::fromStdString(why) + U("）"));
-                }
+                QStringList all = results;
+                if (ok)
+                    all.prepend(U("ニコ生に放送者コメントを送りました"));
+                else
+                    all.prepend(U("ニコ生に送れませんでした（") + QString::fromStdString(why) + U("）"));
+                self->SetStatus(all.join(U("／")));
                 self->UpdatePostEnabled();
             });
+        }).detach();
+    }
+
+    void UpdateTwitchLoginBtn()
+    {
+        const bool loggedIn = !GetAuth().access.empty();
+        twitchLoginBtn_->setText(U(loggedIn ? "ログアウト" : "ログイン"));
+        twitchLoginBtn_->setToolTip(U(loggedIn ? "Twitch のログインを解除します" : "Twitch にログインして、ここからコメントを送れるようにします"));
+    }
+
+    void TwitchLoginOrLogout()
+    {
+        TwitchAuth a = GetAuth();
+        if (!a.access.empty()) {
+            if (QMessageBox::question(this, U("Twitch"), U("Twitch のログインを解除しますか？")) != QMessageBox::Yes)
+                return;
+            DeleteAuthTokens();
+            TwitchAuth cleared;
+            cleared.clientId = settings_.twitchClientId;
+            SetAuth(cleared);
+            UpdateTwitchLoginBtn();
+            StartTwitch();
+            return;
+        }
+
+        if (settings_.twitchClientId.empty()) {
+            bool ok = false;
+            QString id = QInputDialog::getText(
+                this, U("Twitch の Client ID"),
+                U("Twitch Developers（dev.twitch.tv/console）で作ったアプリの Client ID を貼り付けてください。\n"
+                  "アプリの「クライアントのタイプ」は「公開」にしてください。"),
+                QLineEdit::Normal, QString(), &ok);
+            if (!ok || id.trimmed().isEmpty())
+                return;
+            settings_.twitchClientId = id.trimmed().toStdString();
+            SaveSettings(settings_);
+        }
+
+        twitchLoginBtn_->setEnabled(false);
+        SetTwitchStatus(U("Twitch：ログインの準備をしています…"));
+        QPointer<CommentDock> self(this);
+        std::thread([self, clientId = settings_.twitchClientId]() {
+            const std::string scopes = nicolive::UrlEncode("chat:read chat:edit");
+            auto finish = [self](bool ok, QString message) {
+                GetGlobalService().RunInUIThread([self, ok, message]() {
+                    if (!self)
+                        return;
+                    self->twitchLoginBtn_->setEnabled(true);
+                    self->UpdateTwitchLoginBtn();
+                    self->SetTwitchStatus(message);
+                    if (ok)
+                        self->StartTwitch();
+                });
+            };
+
+            auto start = PostForm("https://id.twitch.tv/oauth2/device",
+                                  "client_id=" + nicolive::UrlEncode(clientId) + "&scopes=" + scopes);
+            auto j = json::parse(start.body, nullptr, false);
+            if (start.status != 200 || !j.is_object() || !j.contains("device_code")) {
+                std::string why = !start.error.empty() ? start.error : "HTTP " + std::to_string(start.status);
+                finish(false, U("Twitch：ログインを始められませんでした。Client ID を確かめてください（") +
+                                  QString::fromStdString(why) + U("）"));
+                return;
+            }
+            std::string deviceCode = j.value("device_code", "");
+            std::string userCode = j.value("user_code", "");
+            std::string uri = j.value("verification_uri", "");
+            int interval = j.value("interval", 5);
+            int expires = j.value("expires_in", 1800);
+
+            GetGlobalService().RunInUIThread([self, userCode, uri]() {
+                if (!self)
+                    return;
+                self->SetTwitchStatus(U("Twitch：ブラウザで「許可」を押してください（コード：") +
+                                      QString::fromStdString(userCode) + U("）"));
+                if (uri.rfind("https://", 0) == 0)
+                    QDesktopServices::openUrl(QUrl(QString::fromStdString(uri)));
+            });
+
+            const int64_t deadline = (int64_t)time(nullptr) + expires;
+            while ((int64_t)time(nullptr) < deadline) {
+                std::this_thread::sleep_for(std::chrono::seconds(interval));
+                auto r = PostForm("https://id.twitch.tv/oauth2/token",
+                                  "client_id=" + nicolive::UrlEncode(clientId) + "&scopes=" + scopes +
+                                      "&device_code=" + nicolive::UrlEncode(deviceCode) +
+                                      "&grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code");
+                if (r.status == 200) {
+                    auto t = json::parse(r.body, nullptr, false);
+                    TwitchAuth got;
+                    got.clientId = clientId;
+                    if (t.is_object()) {
+                        got.access = t.value("access_token", "");
+                        got.refresh = t.value("refresh_token", "");
+                    }
+                    std::string login;
+                    int status = 0;
+                    if (got.access.empty() || !ValidateToken(got.access, login, status)) {
+                        finish(false, U("Twitch：ログインの確認に失敗しました"));
+                        return;
+                    }
+                    got.login = login;
+                    SaveAuthTokens(got);
+                    SetAuth(got);
+                    finish(true, U("Twitch：") + QString::fromStdString(login) + U(" でログインしました"));
+                    return;
+                }
+                if (r.body.find("authorization_pending") != std::string::npos)
+                    continue;
+                if (r.body.find("slow_down") != std::string::npos) {
+                    interval += 5;
+                    continue;
+                }
+                std::string why = !r.error.empty() ? r.error : "HTTP " + std::to_string(r.status);
+                finish(false, U("Twitch：ログインできませんでした（") + QString::fromStdString(why) + U("）"));
+                return;
+            }
+            finish(false, U("Twitch：時間切れになりました。もう一度「ログイン」を押してください"));
         }).detach();
     }
 
@@ -1210,6 +1563,8 @@ private:
     QLabel* statusLabel_ = nullptr;
     QPlainTextEdit* log_ = nullptr;
     QLineEdit* twitchEdit_ = nullptr;
+    QPushButton* twitchLoginBtn_ = nullptr;
+    QComboBox* postTarget_ = nullptr;
     QLabel* twitchStatus_ = nullptr;
     QLineEdit* postEdit_ = nullptr;
     QPushButton* postBtn_ = nullptr;
@@ -1245,8 +1600,10 @@ void EmitTwitchComment(int gen, Comment c)
 void EmitTwitchStatus(int gen, QString text)
 {
     GetGlobalService().RunInUIThread([gen, text]() {
-        if (g_dock && gen == g_twitchGen)
+        if (g_dock && gen == g_twitchGen) {
             g_dock->SetTwitchStatus(text);
+            g_dock->UpdatePostEnabled();
+        }
     });
 }
 

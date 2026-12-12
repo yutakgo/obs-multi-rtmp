@@ -28,4 +28,8 @@ HttpResult HttpFetch(const std::string& url, const HttpOptions& options);
 // URL のクエリ用にパーセントエンコードする（UTF-8）
 std::string UrlEncode(const std::string& s);
 
+// Windows の DPAPI で暗号化してファイルに保存する／読み出す（このユーザーのこの PC でしか戻せない）
+bool SaveProtectedFile(const std::string& path, const std::string& data);
+std::string LoadProtectedFile(const std::string& path);
+
 } // namespace nicolive
