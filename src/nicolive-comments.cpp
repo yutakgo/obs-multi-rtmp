@@ -7,6 +7,7 @@
 #include <QBoxLayout>
 #include <QDoubleSpinBox>
 #include <QLineEdit>
+#include <QPlainTextEdit>
 #include <QGraphicsDropShadowEffect>
 #include <QPointer>
 #include <QRegularExpression>
@@ -29,6 +30,7 @@
 #ifdef _WIN32
 #include <Windows.h>
 #include <mmsystem.h>
+#include <winhttp.h>
 #endif
 
 // ニコ生コメントの受信（N Air の NdgrClient と同じ流れ）と VOICEVOX 読み上げ。
@@ -80,6 +82,7 @@ struct CommentSettings {
     double speed = 1.2;
     double volume = 1.0;
     bool readOperator = false;
+    std::string twitchChannel;
 };
 
 CommentSettings LoadSettings()
@@ -95,6 +98,7 @@ CommentSettings LoadSettings()
             s.speed = j.value("speed", 1.2);
             s.volume = j.value("volume", 1.0);
             s.readOperator = j.value("readOperator", false);
+            s.twitchChannel = j.value("twitchChannel", "");
         }
     }
     return s;
@@ -103,7 +107,7 @@ CommentSettings LoadSettings()
 void SaveSettings(const CommentSettings& s)
 {
     EnsureConfigDir();
-    std::string text = json{{"readAloud", s.readAloud}, {"speaker", s.speaker}, {"speed", s.speed}, {"volume", s.volume}, {"readOperator", s.readOperator}}.dump(2);
+    std::string text = json{{"readAloud", s.readAloud}, {"speaker", s.speaker}, {"speed", s.speed}, {"volume", s.volume}, {"readOperator", s.readOperator}, {"twitchChannel", s.twitchChannel}}.dump(2);
     os_quick_write_utf8_file(ConfigFilePath(kSettingsFile).c_str(), text.c_str(), text.size(), false);
 }
 
@@ -229,7 +233,9 @@ private:
 
 struct Comment {
     enum class Kind { Chat, Notice, Gift, Operator };
+    enum class Platform { Nico, Twitch };
     Kind kind = Kind::Chat;
+    Platform platform = Platform::Nico;
     int no = 0;
     std::string name;
     std::string user;
@@ -567,6 +573,253 @@ private:
     bool started_ = false;
 };
 
+// ---- Twitch チャット（匿名で読むだけ。IRC over WebSocket） ----
+
+struct TwitchSession {
+    std::atomic<bool> stop{false};
+    int gen = 0;
+#ifdef _WIN32
+    std::mutex mutex;
+    HINTERNET ws = nullptr;
+#endif
+    void Stop()
+    {
+        stop = true;
+#ifdef _WIN32
+        std::lock_guard<std::mutex> lock(mutex);
+        if (ws) {
+            WinHttpCloseHandle(ws); // 受信待ちを止める
+            ws = nullptr;
+        }
+#endif
+    }
+};
+
+void EmitTwitchComment(int gen, Comment c);
+void EmitTwitchStatus(int gen, QString text);
+
+// IRC のタグ（@a=b;c=d）から値を取り出す
+std::string IrcTag(const std::string& tags, const char* key)
+{
+    std::string k = std::string(key) + "=";
+    size_t pos = 0;
+    while (pos < tags.size()) {
+        size_t end = tags.find(';', pos);
+        if (end == std::string::npos)
+            end = tags.size();
+        if (tags.compare(pos, k.size(), k) == 0)
+            return tags.substr(pos + k.size(), end - pos - k.size());
+        pos = end + 1;
+    }
+    return {};
+}
+
+std::string UnescapeTag(const std::string& v)
+{
+    std::string out;
+    for (size_t i = 0; i < v.size(); i++) {
+        if (v[i] == '\\' && i + 1 < v.size()) {
+            char n = v[++i];
+            out += n == 's' ? ' ' : n == ':' ? ';' : n == '\\' ? '\\' : n;
+        } else {
+            out += v[i];
+        }
+    }
+    return out;
+}
+
+// 1 行を処理する。返事が必要なら reply に入れる
+void HandleIrcLine(const std::shared_ptr<TwitchSession>& s, const std::string& line, std::string& reply,
+                   bool& joined)
+{
+    if (line.empty())
+        return;
+    if (line.rfind("PING", 0) == 0) {
+        reply = "PONG" + line.substr(4) + "\r\n";
+        return;
+    }
+    std::string rest = line;
+    std::string tags;
+    if (rest[0] == '@') {
+        size_t sp = rest.find(' ');
+        if (sp == std::string::npos)
+            return;
+        tags = rest.substr(1, sp - 1);
+        rest = rest.substr(sp + 1);
+    }
+    std::string prefix;
+    if (!rest.empty() && rest[0] == ':') {
+        size_t sp = rest.find(' ');
+        if (sp == std::string::npos)
+            return;
+        prefix = rest.substr(1, sp - 1);
+        rest = rest.substr(sp + 1);
+    }
+    size_t sp = rest.find(' ');
+    std::string command = rest.substr(0, sp);
+    if (command == "JOIN" && !joined) {
+        joined = true;
+        EmitTwitchStatus(s->gen, U("Twitch：コメントを受信中"));
+        return;
+    }
+    if (command != "PRIVMSG" || sp == std::string::npos)
+        return;
+    size_t colon = rest.find(" :", sp);
+    if (colon == std::string::npos)
+        return;
+    std::string text = rest.substr(colon + 2);
+    if (text.rfind("\x01" "ACTION ", 0) == 0) {
+        text = text.substr(8);
+        if (!text.empty() && text.back() == '\x01')
+            text.pop_back();
+    }
+
+    Comment c;
+    c.platform = Comment::Platform::Twitch;
+    c.kind = Comment::Kind::Chat;
+    c.content = text;
+    c.name = UnescapeTag(IrcTag(tags, "display-name"));
+    if (c.name.empty())
+        c.name = prefix.substr(0, prefix.find('!'));
+    EmitTwitchComment(s->gen, std::move(c));
+}
+
+#ifdef _WIN32
+bool WsSend(HINTERNET ws, const std::string& text)
+{
+    return WinHttpWebSocketSend(ws, WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE, (PVOID)text.data(),
+                                (DWORD)text.size()) == NO_ERROR;
+}
+
+// 1 回つないで、切れるまで受信する。受信まで行けたら true
+bool TwitchConnectOnce(const std::shared_ptr<TwitchSession>& s, const std::string& channel, std::string& error)
+{
+    HINTERNET hs = WinHttpOpen(L"obs-multi-rtmp-twitch/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                               WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!hs) {
+        error = "WinHttpOpen failed";
+        return false;
+    }
+    HINTERNET hc = WinHttpConnect(hs, L"irc-ws.chat.twitch.tv", INTERNET_DEFAULT_HTTPS_PORT, 0);
+    HINTERNET hr = hc ? WinHttpOpenRequest(hc, L"GET", L"/", nullptr, WINHTTP_NO_REFERER,
+                                           WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE)
+                      : nullptr;
+    HINTERNET ws = nullptr;
+    if (hr && WinHttpSetOption(hr, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, nullptr, 0) &&
+        WinHttpSendRequest(hr, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+        WinHttpReceiveResponse(hr, nullptr)) {
+        ws = WinHttpWebSocketCompleteUpgrade(hr, 0);
+    }
+    if (!ws)
+        error = "connect failed (" + std::to_string(GetLastError()) + ")";
+    if (hr)
+        WinHttpCloseHandle(hr);
+
+    bool received = false;
+    if (ws) {
+        {
+            std::lock_guard<std::mutex> lock(s->mutex);
+            if (s->stop) {
+                WinHttpCloseHandle(ws);
+                ws = nullptr;
+            } else {
+                s->ws = ws;
+            }
+        }
+        if (ws) {
+            int n = 10000 + (int)(GetTickCount() % 80000);
+            WsSend(ws, "CAP REQ :twitch.tv/tags\r\n");
+            WsSend(ws, "NICK justinfan" + std::to_string(n) + "\r\n");
+            WsSend(ws, "JOIN #" + channel + "\r\n");
+
+            std::string pending;
+            std::vector<char> buf(16384);
+            bool joined = false;
+            while (!s->stop) {
+                DWORD read = 0;
+                WINHTTP_WEB_SOCKET_BUFFER_TYPE type;
+                DWORD rc = WinHttpWebSocketReceive(ws, buf.data(), (DWORD)buf.size(), &read, &type);
+                if (rc != NO_ERROR) {
+                    error = "receive failed (" + std::to_string(rc) + ")";
+                    break;
+                }
+                if (type == WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE) {
+                    error = "closed";
+                    break;
+                }
+                pending.append(buf.data(), read);
+                if (type == WINHTTP_WEB_SOCKET_UTF8_FRAGMENT_BUFFER_TYPE ||
+                    type == WINHTTP_WEB_SOCKET_BINARY_FRAGMENT_BUFFER_TYPE)
+                    continue;
+                size_t pos = 0;
+                for (;;) {
+                    size_t eol = pending.find("\r\n", pos);
+                    if (eol == std::string::npos)
+                        break;
+                    std::string reply;
+                    HandleIrcLine(s, pending.substr(pos, eol - pos), reply, joined);
+                    if (!reply.empty())
+                        WsSend(ws, reply);
+                    pos = eol + 2;
+                }
+                pending.erase(0, pos);
+                if (joined)
+                    received = true;
+            }
+            std::lock_guard<std::mutex> lock(s->mutex);
+            if (s->ws) {
+                WinHttpCloseHandle(s->ws);
+                s->ws = nullptr;
+            }
+        }
+    }
+    if (hc)
+        WinHttpCloseHandle(hc);
+    WinHttpCloseHandle(hs);
+    return received;
+}
+#else
+bool TwitchConnectOnce(const std::shared_ptr<TwitchSession>&, const std::string&, std::string& error)
+{
+    error = "this OS is not supported yet";
+    return false;
+}
+#endif
+
+void RunTwitch(std::shared_ptr<TwitchSession> s, std::string channel)
+{
+    int failures = 0;
+    while (!s->stop) {
+        EmitTwitchStatus(s->gen, U("Twitch：接続しています…"));
+        std::string error;
+        bool ok = TwitchConnectOnce(s, channel, error);
+        if (s->stop)
+            break;
+        failures = ok ? 1 : failures + 1;
+        EmitTwitchStatus(s->gen, U("Twitch：接続が切れました。再接続します…（") + QString::fromStdString(error) +
+                                     U("）"));
+        SleepWhile(s->stop, (std::min)(failures * 3, 30));
+    }
+}
+
+// チャンネル名を整える（URL を貼られても大丈夫なように）
+std::string NormalizeTwitchChannel(QString text)
+{
+    text = text.trimmed().toLower();
+    int slash = text.lastIndexOf('/');
+    if (slash >= 0)
+        text = text.mid(slash + 1);
+    if (text.startsWith('#'))
+        text = text.mid(1);
+    std::string out;
+    for (QChar ch : text) {
+        char16_t u = ch.unicode();
+        if ((u >= 'a' && u <= 'z') || (u >= '0' && u <= '9') || u == '_')
+            out += (char)u;
+    }
+    return out;
+}
+
 // ---- 見た目 ----
 
 void StyleToggle(QPushButton* btn)
@@ -612,6 +865,8 @@ std::shared_ptr<NdgrSession> g_session;
 std::string g_programId;
 std::string g_viewUri;
 std::string g_session_cookie;
+int g_twitchGen = 0;
+std::shared_ptr<TwitchSession> g_twitch;
 
 class CommentDock : public QWidget {
 public:
@@ -670,12 +925,23 @@ public:
         statusLabel_->setStyleSheet("color: #a9b1d6;");
         layout->addWidget(statusLabel_);
 
-        list_ = new QListWidget(this);
-        list_->setWordWrap(true);
-        list_->setTextElideMode(Qt::ElideNone);
-        list_->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
-        list_->setStyleSheet("QListWidget::item { padding: 3px 2px; border-bottom: 1px solid rgba(127,127,127,0.15); }");
-        layout->addWidget(list_, 1);
+        auto twitchRow = new QHBoxLayout();
+        twitchRow->addWidget(new QLabel(U("Twitch"), this));
+        twitchEdit_ = new QLineEdit(this);
+        twitchEdit_->setPlaceholderText(U("チャンネル名（空なら接続しない）"));
+        twitchEdit_->setText(QString::fromStdString(settings_.twitchChannel));
+        twitchRow->addWidget(twitchEdit_, 1);
+        layout->addLayout(twitchRow);
+
+        twitchStatus_ = new QLabel(this);
+        twitchStatus_->setStyleSheet("color: #a9b1d6;");
+        layout->addWidget(twitchStatus_);
+
+        log_ = new QPlainTextEdit(this);
+        log_->setReadOnly(true);
+        log_->setMaximumBlockCount(kMaxItems);
+        log_->setUndoRedoEnabled(false);
+        layout->addWidget(log_, 1);
 
         auto postRow = new QHBoxLayout();
         postEdit_ = new QLineEdit(this);
@@ -726,53 +992,56 @@ public:
                             settings_.volume);
         });
         connect(refreshBtn, &QPushButton::clicked, this, [this]() { LoadSpeakers(); });
+        connect(twitchEdit_, &QLineEdit::editingFinished, this, [this]() {
+            std::string channel = NormalizeTwitchChannel(twitchEdit_->text());
+            twitchEdit_->setText(QString::fromStdString(channel));
+            if (channel == settings_.twitchChannel)
+                return;
+            settings_.twitchChannel = channel;
+            SaveSettings(settings_);
+            StartTwitch();
+        });
 
         g_dock = this;
         SetStatus(g_programId.empty() ? U("放送中の番組はありません（ニコ生パネルでログイン設定をしてください）")
                                       : U("コメントサーバーに接続しています…"));
         LoadSpeakers();
+        StartTwitch();
     }
 
     void AddComment(const Comment& c)
     {
-        QString who;
-        QString text = QString::fromStdString(c.content);
-        QListWidgetItem* item = new QListWidgetItem();
+        QString text = QString::fromStdString(c.content).toHtmlEscaped();
+        QString tag = c.platform == Comment::Platform::Twitch
+                          ? U("<span style='color:#9146ff; font-weight:bold;'>Tw</span> ")
+                          : U("<span style='color:#6272a4;'>ニコ</span> ");
+        QString line;
         switch (c.kind) {
-        case Comment::Kind::Chat:
+        case Comment::Kind::Chat: {
+            QString who;
             if (!c.name.empty())
                 who = QString::fromStdString(c.name);
             else if (!c.user.empty())
                 who = QString::fromStdString(c.user).left(10);
             else
                 who = U("匿名");
-            item->setText((c.no > 0 ? QString::number(c.no) + "  " : QString()) + who + U("：") + text);
+            QString no = c.no > 0 ? U("<span style='color:#6272a4;'>") + QString::number(c.no) + U("</span> ")
+                                  : QString();
+            line = no + U("<span style='color:#8be9fd;'>") + who.toHtmlEscaped() + U("</span>：") + text;
             break;
+        }
         case Comment::Kind::Notice:
-            item->setText(U("【") + QString::fromStdString(c.name) + U("】") + text);
-            item->setForeground(QColor("#8be9fd"));
+            line = U("<span style='color:#8be9fd;'>【") + QString::fromStdString(c.name).toHtmlEscaped() + U("】") +
+                   text + U("</span>");
             break;
         case Comment::Kind::Gift:
-            item->setText(U("【ギフト】") + text);
-            item->setForeground(QColor("#ff79c6"));
+            line = U("<span style='color:#ff79c6;'>【ギフト】") + text + U("</span>");
             break;
-        case Comment::Kind::Operator: {
-            item->setText(U("【放送者】") + text);
-            item->setForeground(QColor("#f1fa8c"));
-            QFont font = item->font();
-            font.setBold(true);
-            item->setFont(font);
+        case Comment::Kind::Operator:
+            line = U("<span style='color:#f1fa8c; font-weight:bold;'>【放送者】") + text + U("</span>");
             break;
         }
-        }
-
-        auto bar = list_->verticalScrollBar();
-        const bool atBottom = bar->value() >= bar->maximum() - 4;
-        list_->addItem(item);
-        while (list_->count() > kMaxItems)
-            delete list_->takeItem(0);
-        if (atBottom)
-            list_->scrollToBottom();
+        Append(tag + line);
 
         if (settings_.readAloud && (c.kind == Comment::Kind::Chat ||
                                     (c.kind == Comment::Kind::Operator && settings_.readOperator))) {
@@ -784,10 +1053,43 @@ public:
 
     void OnConnect(const std::string& programId)
     {
-        list_->clear();
-        auto item = new QListWidgetItem(QString::fromStdString(programId) + U(" のコメントを表示します"));
-        item->setForeground(QColor("#8a8fa8"));
-        list_->addItem(item);
+        AppendInfo(QString::fromStdString(programId) + U(" のコメントを表示します"));
+    }
+
+    void AppendInfo(const QString& text)
+    {
+        Append(U("<span style='color:#8a8fa8;'>") + text.toHtmlEscaped() + U("</span>"));
+    }
+
+    void Append(const QString& html)
+    {
+        auto bar = log_->verticalScrollBar();
+        const bool atBottom = bar->value() >= bar->maximum() - 4;
+        const int keep = bar->value();
+        log_->appendHtml(html);
+        if (atBottom)
+            bar->setValue(bar->maximum());
+        else
+            bar->setValue(keep);
+    }
+
+    void SetTwitchStatus(const QString& text) { twitchStatus_->setText(text); }
+
+    void StartTwitch()
+    {
+        if (g_twitch)
+            g_twitch->Stop();
+        g_twitch.reset();
+        ++g_twitchGen;
+        if (settings_.twitchChannel.empty()) {
+            SetTwitchStatus(U("Twitch：未接続（チャンネル名を入れると接続します）"));
+            return;
+        }
+        AppendInfo(U("Twitch #") + QString::fromStdString(settings_.twitchChannel) + U(" のコメントを表示します"));
+        auto s = std::make_shared<TwitchSession>();
+        s->gen = g_twitchGen;
+        g_twitch = s;
+        std::thread(RunTwitch, s, settings_.twitchChannel).detach();
     }
 
     void SetStatus(const QString& text) { statusLabel_->setText(text); }
@@ -906,7 +1208,9 @@ private:
     QDoubleSpinBox* volumeBox_ = nullptr;
     QCheckBox* readOperatorBox_ = nullptr;
     QLabel* statusLabel_ = nullptr;
-    QListWidget* list_ = nullptr;
+    QPlainTextEdit* log_ = nullptr;
+    QLineEdit* twitchEdit_ = nullptr;
+    QLabel* twitchStatus_ = nullptr;
     QLineEdit* postEdit_ = nullptr;
     QPushButton* postBtn_ = nullptr;
     QString ttsError_;
@@ -927,6 +1231,22 @@ void EmitStatus(int gen, QString text)
     GetGlobalService().RunInUIThread([gen, text]() {
         if (g_dock && gen == g_gen)
             g_dock->SetStatus(text);
+    });
+}
+
+void EmitTwitchComment(int gen, Comment c)
+{
+    GetGlobalService().RunInUIThread([gen, c = std::move(c)]() {
+        if (g_dock && gen == g_twitchGen)
+            g_dock->AddComment(c);
+    });
+}
+
+void EmitTwitchStatus(int gen, QString text)
+{
+    GetGlobalService().RunInUIThread([gen, text]() {
+        if (g_dock && gen == g_twitchGen)
+            g_dock->SetTwitchStatus(text);
     });
 }
 
