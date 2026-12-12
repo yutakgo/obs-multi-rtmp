@@ -8,4 +8,5 @@ class QWidget;
 QWidget* CreateNicoliveCommentDock();
 
 // 接続する番組を切り替える（UI スレッドから呼ぶ）。programId が空なら切断
-void NicoliveCommentsSetProgram(const std::string& programId, const std::string& viewUri);
+void NicoliveCommentsSetProgram(const std::string& programId, const std::string& viewUri,
+                                const std::string& session);

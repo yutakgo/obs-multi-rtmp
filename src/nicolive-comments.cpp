@@ -6,6 +6,7 @@
 
 #include <QBoxLayout>
 #include <QDoubleSpinBox>
+#include <QLineEdit>
 #include <QGraphicsDropShadowEffect>
 #include <QPointer>
 #include <QRegularExpression>
@@ -223,7 +224,7 @@ private:
 // ---- コメント ----
 
 struct Comment {
-    enum class Kind { Chat, Notice, Gift };
+    enum class Kind { Chat, Notice, Gift, Operator };
     Kind kind = Kind::Chat;
     int no = 0;
     std::string name;
@@ -279,6 +280,31 @@ bool DecodeChunkedMessage(std::string_view b, std::string& id, Comment& c)
     while (r.Next(f, wt, v, x)) {
         if (f == 1 && wt == 2) { // meta
             id = StrField(x, 1);
+        } else if (f == 4 && wt == 2) { // NicoliveState -> marquee -> display -> operator_comment
+            Pb st(x);
+            uint32_t f2, wt2;
+            uint64_t v2;
+            std::string_view marquee;
+            while (st.Next(f2, wt2, v2, marquee)) {
+                if (f2 != 4 || wt2 != 2)
+                    continue;
+                Pb mq(marquee);
+                std::string_view display;
+                while (mq.Next(f2, wt2, v2, display)) {
+                    if (f2 != 1 || wt2 != 2)
+                        continue;
+                    Pb dp(display);
+                    std::string_view oc;
+                    while (dp.Next(f2, wt2, v2, oc)) {
+                        if (f2 == 1 && wt2 == 2) {
+                            c.kind = Comment::Kind::Operator;
+                            c.content = StrField(oc, 1);
+                            c.name = StrField(oc, 2);
+                            got = !c.content.empty();
+                        }
+                    }
+                }
+            }
         } else if (f == 2 && wt == 2) { // NicoliveMessage
             Pb m(x);
             uint32_t f2, wt2;
@@ -576,6 +602,7 @@ int g_gen = 0;
 std::shared_ptr<NdgrSession> g_session;
 std::string g_programId;
 std::string g_viewUri;
+std::string g_session_cookie;
 
 class CommentDock : public QWidget {
 public:
@@ -605,9 +632,9 @@ public:
         speedBox_->setToolTip(U("読み上げの速さ"));
         row->addWidget(speedBox_);
 
-        auto refreshBtn = new QPushButton(U("↻"), this);
+        auto refreshBtn = new QPushButton(U("更新"), this);
         refreshBtn->setToolTip(U("VOICEVOX の声の一覧を読み込み直す"));
-        refreshBtn->setFixedWidth(32);
+        
         row->addWidget(refreshBtn);
         layout->addLayout(row);
 
@@ -622,6 +649,18 @@ public:
         list_->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
         list_->setStyleSheet("QListWidget::item { padding: 3px 2px; border-bottom: 1px solid rgba(127,127,127,0.15); }");
         layout->addWidget(list_, 1);
+
+        auto postRow = new QHBoxLayout();
+        postEdit_ = new QLineEdit(this);
+        postEdit_->setPlaceholderText(U("放送者コメントを送る（Enter で送信）"));
+        postEdit_->setMaxLength(80);
+        postRow->addWidget(postEdit_, 1);
+        postBtn_ = new QPushButton(U("送信"), this);
+        postRow->addWidget(postBtn_);
+        layout->addLayout(postRow);
+        connect(postEdit_, &QLineEdit::returnPressed, this, [this]() { Post(); });
+        connect(postBtn_, &QPushButton::clicked, this, [this]() { Post(); });
+        UpdatePostEnabled();
 
         readBtn_->setChecked(settings_.readAloud);
         speedBox_->setValue(settings_.speed);
@@ -675,6 +714,14 @@ public:
             item->setText(U("【ギフト】") + text);
             item->setForeground(QColor("#ff79c6"));
             break;
+        case Comment::Kind::Operator: {
+            item->setText(U("【放送者】") + text);
+            item->setForeground(QColor("#f1fa8c"));
+            QFont font = item->font();
+            font.setBold(true);
+            item->setFont(font);
+            break;
+        }
         }
 
         auto bar = list_->verticalScrollBar();
@@ -702,6 +749,13 @@ public:
 
     void SetStatus(const QString& text) { statusLabel_->setText(text); }
 
+    void UpdatePostEnabled()
+    {
+        const bool can = !g_programId.empty() && !g_session_cookie.empty() && !posting_;
+        postEdit_->setEnabled(!g_programId.empty() && !g_session_cookie.empty());
+        postBtn_->setEnabled(can);
+    }
+
     void SetTtsError(const QString& text)
     {
         ttsError_ = text;
@@ -713,6 +767,41 @@ private:
     {
         readBtn_->setText(U(readBtn_->isChecked() ? "読み上げ ON" : "読み上げ OFF"));
         ApplyGlow(readBtn_, readBtn_->isChecked());
+    }
+
+    void Post()
+    {
+        QString text = postEdit_->text().trimmed();
+        if (text.isEmpty() || posting_ || g_programId.empty() || g_session_cookie.empty())
+            return;
+        posting_ = true;
+        UpdatePostEnabled();
+        QPointer<CommentDock> self(this);
+        std::thread([self, programId = g_programId, session = g_session_cookie, body = text.toStdString()]() {
+            std::string json_body = json{{"text", body}, {"isPermCommand", false}}.dump();
+            nicolive::HttpOptions o;
+            o.method = "PUT";
+            o.headers = {{"Cookie", "user_session=" + session},
+                         {"X-Niconico-Session", session},
+                         {"Content-Type", "application/json"},
+                         {"Accept", "application/json"}};
+            o.body = &json_body;
+            auto r = nicolive::HttpFetch("https://live2.nicovideo.jp/watch/" + programId + "/operator_comment", o);
+            bool ok = r.error.empty() && r.status >= 200 && r.status < 300;
+            std::string why = !r.error.empty() ? r.error : "HTTP " + std::to_string(r.status);
+            GetGlobalService().RunInUIThread([self, ok, why]() {
+                if (!self)
+                    return;
+                self->posting_ = false;
+                if (ok) {
+                    self->postEdit_->clear();
+                    self->SetStatus(U("放送者コメントを送りました"));
+                } else {
+                    self->SetStatus(U("放送者コメントを送れませんでした（") + QString::fromStdString(why) + U("）"));
+                }
+                self->UpdatePostEnabled();
+            });
+        }).detach();
     }
 
     void LoadSpeakers()
@@ -764,7 +853,7 @@ private:
         speakerBox_->setCurrentIndex(select);
         loadingSpeakers_ = false;
         if (!ok)
-            SetStatus(U("VOICEVOX につながりませんでした。起動してから ↻ を押してください"));
+            SetStatus(U("VOICEVOX につながりませんでした。起動してから「更新」を押してください"));
     }
 
     CommentSettings settings_;
@@ -773,8 +862,11 @@ private:
     QDoubleSpinBox* speedBox_ = nullptr;
     QLabel* statusLabel_ = nullptr;
     QListWidget* list_ = nullptr;
+    QLineEdit* postEdit_ = nullptr;
+    QPushButton* postBtn_ = nullptr;
     QString ttsError_;
     bool loadingSpeakers_ = false;
+    bool posting_ = false;
 };
 
 void EmitComment(int gen, Comment c)
@@ -816,10 +908,15 @@ QWidget* CreateNicoliveCommentDock()
     return new CommentDock();
 }
 
-void NicoliveCommentsSetProgram(const std::string& programId, const std::string& viewUri)
+void NicoliveCommentsSetProgram(const std::string& programId, const std::string& viewUri,
+                                const std::string& session)
 {
-    if (programId == g_programId && viewUri == g_viewUri)
+    g_session_cookie = session;
+    if (programId == g_programId && viewUri == g_viewUri) {
+        if (g_dock)
+            g_dock->UpdatePostEnabled();
         return;
+    }
 
     if (g_session)
         g_session->stop = true;
@@ -828,6 +925,8 @@ void NicoliveCommentsSetProgram(const std::string& programId, const std::string&
     g_viewUri = viewUri;
     ++g_gen;
 
+    if (g_dock)
+        g_dock->UpdatePostEnabled();
     if (programId.empty()) {
         if (g_dock)
             g_dock->SetStatus(U("放送中の番組はありません"));
