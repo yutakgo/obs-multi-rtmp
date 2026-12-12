@@ -79,6 +79,7 @@ struct CommentSettings {
     int speaker = 3;
     double speed = 1.2;
     double volume = 1.0;
+    bool readOperator = false;
 };
 
 CommentSettings LoadSettings()
@@ -93,6 +94,7 @@ CommentSettings LoadSettings()
             s.speaker = j.value("speaker", 3);
             s.speed = j.value("speed", 1.2);
             s.volume = j.value("volume", 1.0);
+            s.readOperator = j.value("readOperator", false);
         }
     }
     return s;
@@ -101,7 +103,7 @@ CommentSettings LoadSettings()
 void SaveSettings(const CommentSettings& s)
 {
     EnsureConfigDir();
-    std::string text = json{{"readAloud", s.readAloud}, {"speaker", s.speaker}, {"speed", s.speed}, {"volume", s.volume}}.dump(2);
+    std::string text = json{{"readAloud", s.readAloud}, {"speaker", s.speaker}, {"speed", s.speed}, {"volume", s.volume}, {"readOperator", s.readOperator}}.dump(2);
     os_quick_write_utf8_file(ConfigFilePath(kSettingsFile).c_str(), text.c_str(), text.size(), false);
 }
 
@@ -658,6 +660,8 @@ public:
         auto testBtn = new QPushButton(U("試し読み"), this);
         testBtn->setToolTip(U("今の声・速さ・音量で読み上げてみる"));
         row2->addWidget(testBtn);
+        readOperatorBox_ = new QCheckBox(U("放送者コメントも読む"), this);
+        row2->addWidget(readOperatorBox_);
         row2->addStretch(1);
         layout->addLayout(row2);
 
@@ -688,6 +692,7 @@ public:
         readBtn_->setChecked(settings_.readAloud);
         speedBox_->setValue(settings_.speed);
         volumeBox_->setValue(settings_.volume);
+        readOperatorBox_->setChecked(settings_.readOperator);
         UpdateReadBtn();
 
         connect(readBtn_, &QPushButton::toggled, this, [this](bool on) {
@@ -709,6 +714,10 @@ public:
         });
         connect(volumeBox_, qOverload<double>(&QDoubleSpinBox::valueChanged), this, [this](double v) {
             settings_.volume = v;
+            SaveSettings(settings_);
+        });
+        connect(readOperatorBox_, &QCheckBox::toggled, this, [this](bool on) {
+            settings_.readOperator = on;
             SaveSettings(settings_);
         });
         connect(testBtn, &QPushButton::clicked, this, [this]() {
@@ -765,7 +774,8 @@ public:
         if (atBottom)
             list_->scrollToBottom();
 
-        if (c.kind == Comment::Kind::Chat && settings_.readAloud) {
+        if (settings_.readAloud && (c.kind == Comment::Kind::Chat ||
+                                    (c.kind == Comment::Kind::Operator && settings_.readOperator))) {
             QString t = ReadText(c);
             if (!t.isEmpty())
                 Tts::Get().Push(t.toStdString(), settings_.speaker, settings_.speed, settings_.volume);
@@ -894,6 +904,7 @@ private:
     QComboBox* speakerBox_ = nullptr;
     QDoubleSpinBox* speedBox_ = nullptr;
     QDoubleSpinBox* volumeBox_ = nullptr;
+    QCheckBox* readOperatorBox_ = nullptr;
     QLabel* statusLabel_ = nullptr;
     QListWidget* list_ = nullptr;
     QLineEdit* postEdit_ = nullptr;
