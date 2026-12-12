@@ -59,6 +59,10 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
   ./src/helpers.cpp
   ./src/nicolive-widget.h
   ./src/nicolive-widget.cpp
+  ./src/nicolive-http.h
+  ./src/nicolive-http.cpp
+  ./src/nicolive-comments.h
+  ./src/nicolive-comments.cpp
 )
 
 target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
@@ -67,7 +71,7 @@ target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
 )
 
 if(WIN32)
-  target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE winhttp crypt32)
+  target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE winhttp crypt32 winmm)
 endif()
 
 set_target_properties_plugin(${CMAKE_PROJECT_NAME} PROPERTIES OUTPUT_NAME ${_name})
