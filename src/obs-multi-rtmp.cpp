@@ -7,6 +7,7 @@
 
 #include "push-widget.h"
 #include "nicolive-widget.h"
+#include "nicolive-comments.h"
 #include "edit-targets-dialog.h"
 #include "plugin-support.h"
 
@@ -624,6 +625,11 @@ bool obs_module_load()
         delete dock;
         return false;
     }
+
+    auto commentDock = CreateNicoliveCommentDock();
+    commentDock->setObjectName("obs-multi-rtmp-nicolive-comments");
+    if (!obs_frontend_add_dock_by_id("obs-multi-rtmp-nicolive-comments", "ニコ生コメント", commentDock))
+        delete commentDock;
 
     obs_hotkey_register_frontend(
         "obs-multi-rtmp.start_all",

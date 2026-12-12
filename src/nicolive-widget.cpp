@@ -2,6 +2,8 @@
 
 #include "nicolive-widget.h"
 #include "json.hpp"
+#include "nicolive-http.h"
+#include "nicolive-comments.h"
 
 #include <QBoxLayout>
 #include <QDateTime>
@@ -37,7 +39,7 @@ constexpr int64_t kExtendBeforeSeconds = 5 * 60;     // 終了の何秒前に自
 constexpr int kExtendMinutes = 30;                   // 1 回の延長時間
 constexpr int kPollIntervalMs = 30 * 1000;           // 番組状態を確認する間隔
 
-[[maybe_unused]] const char* kLiveHost = "live2.nicovideo.jp";
+const char* kLiveHost = "live2.nicovideo.jp";
 const char* kSessionFile = "nicolive-session.bin";
 const char* kSettingsFile = "nicolive-settings.json";
 
@@ -75,84 +77,24 @@ bool IsValidSession(const std::string& s)
     return true;
 }
 
-struct HttpResult {
-    int status = 0;
-    std::string body;
-    std::string error;
-};
-
-#ifdef _WIN32
-
-std::wstring ToWide(const std::string& s)
-{
-    if (s.empty())
-        return {};
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
-    std::wstring w(n, L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), w.data(), n);
-    return w;
-}
+using nicolive::HttpResult;
 
 HttpResult HttpRequest(const char* method, const std::string& path, const std::string& session,
                        const std::string* jsonBody)
 {
-    HttpResult r;
-    HINTERNET hs = WinHttpOpen(L"obs-multi-rtmp-nicolive/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-                               WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!hs) {
-        r.error = "WinHttpOpen failed";
-        return r;
+    nicolive::HttpOptions o;
+    o.method = method;
+    o.headers = {{"Cookie", "user_session=" + session},
+                 {"X-Niconico-Session", session},
+                 {"Accept", "application/json"}};
+    if (jsonBody) {
+        o.headers.push_back({"Content-Type", "application/json"});
+        o.body = jsonBody;
     }
-    WinHttpSetTimeouts(hs, 10000, 10000, 15000, 15000);
-
-    HINTERNET hc = WinHttpConnect(hs, ToWide(kLiveHost).c_str(), INTERNET_DEFAULT_HTTPS_PORT, 0);
-    HINTERNET hr = hc ? WinHttpOpenRequest(hc, ToWide(method).c_str(), ToWide(path).c_str(), nullptr,
-                                           WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE)
-                      : nullptr;
-    if (!hr) {
-        r.error = "connect failed (" + std::to_string(GetLastError()) + ")";
-        if (hc)
-            WinHttpCloseHandle(hc);
-        WinHttpCloseHandle(hs);
-        return r;
-    }
-
-    std::string headers = "Cookie: user_session=" + session + "\r\n" + "X-Niconico-Session: " + session + "\r\n" +
-                          "Accept: application/json\r\n";
-    if (jsonBody)
-        headers += "Content-Type: application/json\r\n";
-    std::wstring wh = ToWide(headers);
-
-    DWORD bodyLen = jsonBody ? (DWORD)jsonBody->size() : 0;
-    BOOL ok = WinHttpSendRequest(hr, wh.c_str(), (DWORD)-1L,
-                                 jsonBody ? (LPVOID)jsonBody->data() : WINHTTP_NO_REQUEST_DATA, bodyLen, bodyLen, 0);
-    if (ok)
-        ok = WinHttpReceiveResponse(hr, nullptr);
-
-    if (ok) {
-        DWORD code = 0, size = sizeof(code);
-        WinHttpQueryHeaders(hr, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX,
-                            &code, &size, WINHTTP_NO_HEADER_INDEX);
-        r.status = (int)code;
-        for (;;) {
-            DWORD avail = 0;
-            if (!WinHttpQueryDataAvailable(hr, &avail) || avail == 0)
-                break;
-            std::string buf(avail, '\0');
-            DWORD read = 0;
-            if (!WinHttpReadData(hr, buf.data(), avail, &read))
-                break;
-            r.body.append(buf.data(), read);
-        }
-    } else {
-        r.error = "request failed (" + std::to_string(GetLastError()) + ")";
-    }
-
-    WinHttpCloseHandle(hr);
-    WinHttpCloseHandle(hc);
-    WinHttpCloseHandle(hs);
-    return r;
+    return nicolive::HttpFetch(std::string("https://") + kLiveHost + path, o);
 }
+
+#ifdef _WIN32
 
 // user_session は Windows の DPAPI で暗号化して保存する（このユーザーのこの PC でしか戻せない）
 bool SaveSession(const std::string& s)
@@ -199,13 +141,6 @@ std::string LoadSession()
 
 #else
 
-HttpResult HttpRequest(const char*, const std::string&, const std::string&, const std::string*)
-{
-    HttpResult r;
-    r.error = "this OS is not supported yet";
-    return r;
-}
-
 bool SaveSession(const std::string&)
 {
     return false;
@@ -232,6 +167,7 @@ struct PollResult {
     std::string programId;
     std::string title;
     std::string status;
+    std::string viewUri;
     int64_t beginAt = 0;
     int64_t endAt = 0;
     bool extendTried = false;
@@ -332,6 +268,9 @@ PollResult DoPoll(const std::string& session, bool autoExtend, int64_t lastTried
     pr.status = GetStr(data, "status");
     pr.beginAt = GetInt(data, "beginAt");
     pr.endAt = GetInt(data, "endAt");
+    auto rooms = data.find("rooms");
+    if (rooms != data.end() && rooms->is_array() && !rooms->empty() && rooms->at(0).is_object())
+        pr.viewUri = GetStr(rooms->at(0), "viewUri");
     pr.ok = true;
 
     const int64_t now = (int64_t)time(nullptr);
@@ -565,6 +504,10 @@ private:
 
         programId_ = pr.programId;
         title_ = pr.title;
+        if (pr.status == "onAir" || pr.status == "test")
+            NicoliveCommentsSetProgram(pr.programId, pr.viewUri);
+        else
+            NicoliveCommentsSetProgram(std::string(), std::string());
         status_ = pr.status;
         beginAt_ = pr.beginAt;
         endAt_ = pr.endAt;
@@ -630,6 +573,7 @@ private:
 
         if (value.empty()) {
             DeleteSession();
+            NicoliveCommentsSetProgram(std::string(), std::string());
             session_.clear();
             programId_.clear();
             status_.clear();
