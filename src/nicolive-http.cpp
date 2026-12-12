@@ -3,6 +3,9 @@
 #ifdef _WIN32
 #include <Windows.h>
 #include <winhttp.h>
+#include <wincrypt.h>
+#include <cstdio>
+#include <vector>
 #endif
 
 namespace nicolive {
@@ -130,7 +133,56 @@ HttpResult HttpFetch(const std::string& url, const HttpOptions& options)
     return r;
 }
 
+bool SaveProtectedFile(const std::string& path, const std::string& data)
+{
+    DATA_BLOB in{(DWORD)data.size(), (BYTE*)data.data()};
+    DATA_BLOB out{};
+    if (!CryptProtectData(&in, L"obs-multi-rtmp", nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out))
+        return false;
+    bool ok = false;
+    FILE* f = _wfopen(ToWide(path).c_str(), L"wb");
+    if (f) {
+        ok = fwrite(out.pbData, 1, out.cbData, f) == out.cbData;
+        fclose(f);
+    }
+    LocalFree(out.pbData);
+    return ok;
+}
+
+std::string LoadProtectedFile(const std::string& path)
+{
+    FILE* f = _wfopen(ToWide(path).c_str(), L"rb");
+    if (!f)
+        return {};
+    std::vector<BYTE> data;
+    BYTE buf[1024];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0)
+        data.insert(data.end(), buf, buf + n);
+    fclose(f);
+    if (data.empty())
+        return {};
+    DATA_BLOB in{(DWORD)data.size(), data.data()};
+    DATA_BLOB out{};
+    if (!CryptUnprotectData(&in, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out))
+        return {};
+    std::string s((const char*)out.pbData, out.cbData);
+    SecureZeroMemory(out.pbData, out.cbData);
+    LocalFree(out.pbData);
+    return s;
+}
+
 #else
+
+bool SaveProtectedFile(const std::string&, const std::string&)
+{
+    return false;
+}
+
+std::string LoadProtectedFile(const std::string&)
+{
+    return {};
+}
 
 HttpResult HttpFetch(const std::string&, const HttpOptions&)
 {
