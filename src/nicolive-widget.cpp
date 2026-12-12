@@ -37,7 +37,7 @@ constexpr int64_t kExtendBeforeSeconds = 5 * 60;     // 終了の何秒前に自
 constexpr int kExtendMinutes = 30;                   // 1 回の延長時間
 constexpr int kPollIntervalMs = 30 * 1000;           // 番組状態を確認する間隔
 
-const char* kLiveHost = "live2.nicovideo.jp";
+[[maybe_unused]] const char* kLiveHost = "live2.nicovideo.jp";
 const char* kSessionFile = "nicolive-session.bin";
 const char* kSettingsFile = "nicolive-settings.json";
 
