@@ -12,6 +12,8 @@
 #include "protocols.h"
 
 #include "obs.hpp"
+#include <QGraphicsDropShadowEffect>
+#include <QColor>
 
 static nlohmann::json OBSDataToJson(obs_data_t* data)
 {
@@ -727,19 +729,90 @@ class PushWidgetImpl : public PushWidget, public IOBSOutputEventHanlder
         last_info_time_ = now;
     }
 
-    void UpdateStatusDot(bool stopped = false) {
-        if (!status_dot_)
+    // Neon toggle (HourouSketch palette): ON = neon pink with glow.
+    enum class ToggleState { Off, Connecting, Reconnecting, Live, Stopping, Error };
+
+    void ApplyToggleStyle(ToggleState st) {
+        if (!btn_)
             return;
 
-        const char* color = "#888888"; // stopped / idle
-        if (isReconnecting_ || isConnecting_)
-            color = "#e6b800"; // connecting / reconnecting
-        else if (!stopped && IsRunning())
-            color = "#2ecc71"; // live
-        else if (lastErrorCode_ != 0)
-            color = "#e74c3c"; // last attempt failed
+        QString text;
+        QString normal;
+        QString hover;
+        bool glow = false;
 
-        status_dot_->setStyleSheet(QString("color: %1;").arg(color));
+        switch (st) {
+        case ToggleState::Live:
+            text = (QString(QChar(0x25CF)) + QStringLiteral(" ON"));
+            normal = "background-color: #ff79c6; color: #1a1b26; border: 1px solid #ff8fd6;";
+            hover = "background-color: #ff8fd6; color: #1a1b26; border: 1px solid #ffd0ec;";
+            glow = true;
+            break;
+        case ToggleState::Connecting:
+        case ToggleState::Reconnecting:
+            text = QString::fromUtf8(obs_module_text(st == ToggleState::Connecting ? "Status.Connecting" : "Status.Reconnecting"));
+            normal = "background-color: #3a3320; color: #e6b800; border: 1px solid #e6b800;";
+            hover = "background-color: #4a4128; color: #ffd23f; border: 1px solid #ffd23f;";
+            break;
+        case ToggleState::Stopping:
+            text = QString::fromUtf8(obs_module_text("Status.Stopping"));
+            normal = "background-color: #2b2d3a; color: #a9b1d6; border: 1px solid #737aa2;";
+            hover = normal;
+            break;
+        case ToggleState::Error:
+            text = QString::fromUtf8("OFF");
+            normal = "background-color: #3a1f24; color: #e74c3c; border: 1px solid #e74c3c;";
+            hover = "background-color: #3a1f24; color: #ff79c6; border: 1px solid #ff79c6;";
+            break;
+        case ToggleState::Off:
+        default:
+            text = QString::fromUtf8("OFF");
+            normal = "background-color: #2b2d3a; color: #8a8fa8; border: 1px solid #44475a;";
+            hover = "background-color: #2b2d3a; color: #ff79c6; border: 1px solid #ff79c6;";
+            break;
+        }
+
+        btn_->setText(text);
+        btn_->setToolTip(QString::fromUtf8(obs_module_text(
+            (st == ToggleState::Off || st == ToggleState::Error) ? "Btn.Start" : "Status.Stop")));
+        btn_->setStyleSheet(QString(
+            "QPushButton { border-radius: 6px; padding: 4px 12px; font-weight: bold; %1 }"
+            "QPushButton:hover { %2 }").arg(normal, hover));
+
+        if (glow) {
+            auto effect = qobject_cast<QGraphicsDropShadowEffect*>(btn_->graphicsEffect());
+            if (!effect) {
+                effect = new QGraphicsDropShadowEffect(btn_);
+                effect->setOffset(0, 0);
+                effect->setBlurRadius(18);
+                effect->setColor(QColor(255, 110, 200, 170));
+                btn_->setGraphicsEffect(effect);
+            }
+        } else {
+            btn_->setGraphicsEffect(nullptr);
+        }
+    }
+
+    void UpdateStatusDot(bool stopped = false) {
+        const char* color = "#888888"; // stopped / idle
+        ToggleState st = ToggleState::Off;
+        if (isReconnecting_) {
+            color = "#e6b800";
+            st = ToggleState::Reconnecting;
+        } else if (isConnecting_) {
+            color = "#e6b800"; // connecting
+            st = ToggleState::Connecting;
+        } else if (!stopped && IsRunning()) {
+            color = "#ff79c6"; // live (neon pink)
+            st = ToggleState::Live;
+        } else if (lastErrorCode_ != 0) {
+            color = "#e74c3c"; // last attempt failed
+            st = ToggleState::Error;
+        }
+
+        if (status_dot_)
+            status_dot_->setStyleSheet(QString("color: %1;").arg(color));
+        ApplyToggleStyle(st);
     }
 
     OBS_MULTI_RTMP_DEFINE_WEAK_THIS()
@@ -806,10 +879,15 @@ public:
         btn_->setSizePolicy(QSizePolicy::Minimum, QSizePolicy::Preferred);
         btn_->setMinimumHeight(btn_->fontMetrics().height() + 8);
         {
+            // Wide enough for every toggle label so the button doesn't jump around.
             auto fm = btn_->fontMetrics();
-            auto startW = fm.horizontalAdvance(QString::fromUtf8(obs_module_text("Btn.Start")));
-            auto stopW = fm.horizontalAdvance(QString::fromUtf8(obs_module_text("Status.Stop")));
-            btn_->setMinimumWidth((startW > stopW ? startW : stopW) + 24);
+            int maxW = fm.horizontalAdvance((QString(QChar(0x25CF)) + QStringLiteral(" ON")));
+            for (auto key : { "Status.Connecting", "Status.Reconnecting", "Status.Stopping" }) {
+                int w = fm.horizontalAdvance(QString::fromUtf8(obs_module_text(key)));
+                if (w > maxW)
+                    maxW = w;
+            }
+            btn_->setMinimumWidth(maxW + 40);
         }
         // Title takes the remaining space so the button stays compact.
         layout->setColumnStretch(1, 1);
@@ -1219,6 +1297,7 @@ public:
             btn_->setText(obs_module_text("Status.Stop"));
             btn_->setEnabled(true);
             SetMsg(obs_module_text("Status.Stopping"));
+            ApplyToggleStyle(ToggleState::Stopping);
         });
     }
 
