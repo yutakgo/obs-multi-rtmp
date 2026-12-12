@@ -78,6 +78,7 @@ struct CommentSettings {
     bool readAloud = false;
     int speaker = 3;
     double speed = 1.2;
+    double volume = 1.0;
 };
 
 CommentSettings LoadSettings()
@@ -91,6 +92,7 @@ CommentSettings LoadSettings()
             s.readAloud = j.value("readAloud", false);
             s.speaker = j.value("speaker", 3);
             s.speed = j.value("speed", 1.2);
+            s.volume = j.value("volume", 1.0);
         }
     }
     return s;
@@ -99,7 +101,7 @@ CommentSettings LoadSettings()
 void SaveSettings(const CommentSettings& s)
 {
     EnsureConfigDir();
-    std::string text = json{{"readAloud", s.readAloud}, {"speaker", s.speaker}, {"speed", s.speed}}.dump(2);
+    std::string text = json{{"readAloud", s.readAloud}, {"speaker", s.speaker}, {"speed", s.speed}, {"volume", s.volume}}.dump(2);
     os_quick_write_utf8_file(ConfigFilePath(kSettingsFile).c_str(), text.c_str(), text.size(), false);
 }
 
@@ -472,12 +474,12 @@ public:
         return *t;
     }
 
-    void Push(std::string text, int speaker, double speed)
+    void Push(std::string text, int speaker, double speed, double volume)
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (queue_.size() >= kMaxQueue)
             queue_.pop_front();
-        queue_.push_back({std::move(text), speaker, speed});
+        queue_.push_back({std::move(text), speaker, speed, volume});
         if (!started_) {
             started_ = true;
             std::thread([this]() { Loop(); }).detach();
@@ -496,6 +498,7 @@ private:
         std::string text;
         int speaker;
         double speed;
+        double volume;
     };
 
     void Loop()
@@ -532,6 +535,7 @@ private:
             return false;
         }
         j["speedScale"] = item.speed;
+        j["volumeScale"] = item.volume;
         std::string body = j.dump();
 
         nicolive::HttpOptions s;
@@ -545,7 +549,10 @@ private:
             return false;
         }
 #ifdef _WIN32
-        PlaySoundA(wav.body.data(), nullptr, SND_MEMORY | SND_SYNC | SND_NODEFAULT);
+        if (!PlaySoundA(wav.body.data(), nullptr, SND_MEMORY | SND_SYNC | SND_NODEFAULT)) {
+            error = "PlaySound failed";
+            return false;
+        }
 #endif
         return true;
     }
@@ -638,6 +645,22 @@ public:
         row->addWidget(refreshBtn);
         layout->addLayout(row);
 
+        auto row2 = new QHBoxLayout();
+        auto volLabel = new QLabel(U("音量"), this);
+        row2->addWidget(volLabel);
+        volumeBox_ = new QDoubleSpinBox(this);
+        volumeBox_->setRange(0.0, 2.0);
+        volumeBox_->setSingleStep(0.1);
+        volumeBox_->setDecimals(1);
+        volumeBox_->setSuffix(U("倍"));
+        volumeBox_->setToolTip(U("読み上げの音量"));
+        row2->addWidget(volumeBox_);
+        auto testBtn = new QPushButton(U("試し読み"), this);
+        testBtn->setToolTip(U("今の声・速さ・音量で読み上げてみる"));
+        row2->addWidget(testBtn);
+        row2->addStretch(1);
+        layout->addLayout(row2);
+
         statusLabel_ = new QLabel(this);
         statusLabel_->setWordWrap(true);
         statusLabel_->setStyleSheet("color: #a9b1d6;");
@@ -664,6 +687,7 @@ public:
 
         readBtn_->setChecked(settings_.readAloud);
         speedBox_->setValue(settings_.speed);
+        volumeBox_->setValue(settings_.volume);
         UpdateReadBtn();
 
         connect(readBtn_, &QPushButton::toggled, this, [this](bool on) {
@@ -682,6 +706,15 @@ public:
                 return;
             settings_.speaker = speakerBox_->itemData(index).toInt();
             SaveSettings(settings_);
+        });
+        connect(volumeBox_, qOverload<double>(&QDoubleSpinBox::valueChanged), this, [this](double v) {
+            settings_.volume = v;
+            SaveSettings(settings_);
+        });
+        connect(testBtn, &QPushButton::clicked, this, [this]() {
+            SetStatus(U("試し読みしています…"));
+            Tts::Get().Push(U("コメントの読み上げテストです").toStdString(), settings_.speaker, settings_.speed,
+                            settings_.volume);
         });
         connect(refreshBtn, &QPushButton::clicked, this, [this]() { LoadSpeakers(); });
 
@@ -735,7 +768,7 @@ public:
         if (c.kind == Comment::Kind::Chat && settings_.readAloud) {
             QString t = ReadText(c);
             if (!t.isEmpty())
-                Tts::Get().Push(t.toStdString(), settings_.speaker, settings_.speed);
+                Tts::Get().Push(t.toStdString(), settings_.speaker, settings_.speed, settings_.volume);
         }
     }
 
@@ -860,6 +893,7 @@ private:
     QPushButton* readBtn_ = nullptr;
     QComboBox* speakerBox_ = nullptr;
     QDoubleSpinBox* speedBox_ = nullptr;
+    QDoubleSpinBox* volumeBox_ = nullptr;
     QLabel* statusLabel_ = nullptr;
     QListWidget* list_ = nullptr;
     QLineEdit* postEdit_ = nullptr;
