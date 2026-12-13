@@ -1360,7 +1360,8 @@ html,body{margin:0;background:transparent;overflow:hidden;font-family:"Noto Sans
 .c{position:relative;overflow:hidden;border-radius:10px;padding:8px 12px 8px 16px;color:#fff;
  background:linear-gradient(90deg,rgba(48,26,72,.86),rgba(24,24,42,.82) 55%,rgba(18,40,58,.74));
  font-size:var(--size,22px);line-height:1.45;word-break:break-word;animation:in .3s ease-out}
-.c::before{content:'';position:absolute;left:0;top:0;bottom:0;width:4px;background:linear-gradient(180deg,#b13eba,#9354bd)}
+.c::before{content:'';position:absolute;left:0;top:0;bottom:0;width:4px;background:linear-gradient(180deg,#b13eba,#8b4db7 50%,#3f66b5);
+ background-size:4px var(--h,100vh);background-position:0 calc(-1*var(--y,0px));background-repeat:no-repeat}
 body.mono .c{background:rgba(18,20,28,.84)}
 body.mono .c::before{background:#1fbeff}
 .c.out{animation:out .6s forwards}
@@ -1377,6 +1378,9 @@ if(P.get('theme')==='mono')document.body.classList.add('mono');
 if(P.get('size'))document.documentElement.style.setProperty('--size',P.get('size')+'px');
 const list=document.getElementById('list');let last=-1,reset=null;const shown=new Map();
 const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+// 線のグラデは画面(ソース)全体で1本：上にあるコメントほどマゼンタ、下ほど青
+function lines(){const H=innerHeight;for(const e of list.children){e.style.setProperty('--h',H+'px');e.style.setProperty('--y',e.getBoundingClientRect().top+'px');}}
+addEventListener('resize',lines);
 const CLS={nico:'nico',twitch:'tw',youtube:'yt'},LAB={nico:'ニコ',twitch:'Tw',youtube:'YT'};
 async function tick(){
  try{
@@ -1394,6 +1398,7 @@ async function tick(){
    while(list.children.length>MAX){shown.forEach((v,k)=>{if(v===list.firstChild)shown.delete(k);});list.firstChild.remove();}
   }
  }catch(e){}
+ lines();
  setTimeout(tick,700);
 }
 tick();
