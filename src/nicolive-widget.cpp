@@ -10,6 +10,8 @@
 #include <QGraphicsDropShadowEffect>
 #include <QInputDialog>
 #include <QPointer>
+#include <QDesktopServices>
+#include <QUrl>
 
 #include <atomic>
 #include <cstring>
@@ -401,6 +403,18 @@ public:
         buttons->addWidget(loginBtn_);
         layout->addLayout(buttons);
 
+        auto programRow = new QHBoxLayout();
+        createBtn_ = new QPushButton(U("番組作成"), this);
+        createBtn_->setToolTip(U("ニコ生の番組作成ページをブラウザで開きます"));
+        programRow->addWidget(createBtn_);
+        editBtn_ = new QPushButton(U("番組編集"), this);
+        editBtn_->setToolTip(U("今の番組の編集ページをブラウザで開きます"));
+        programRow->addWidget(editBtn_);
+        startBtn_ = new QPushButton(U("番組開始"), this);
+        startBtn_->setToolTip(U("テスト中の番組を放送開始します（確認が出ます）"));
+        programRow->addWidget(startBtn_);
+        layout->addLayout(programRow);
+
         endBtn_ = new QPushButton(U("番組を終了"), this);
         endBtn_->setToolTip(U("ニコ生の番組を終了します（確認が出ます）"));
         endBtn_->setStyleSheet("QPushButton { color: #ff6b6b; border: 1px solid #a04848; border-radius: 6px; padding: 4px 10px; }"
@@ -426,6 +440,14 @@ public:
         });
         connect(extendNowBtn_, &QPushButton::clicked, this, [this]() { ExtendNow(); });
         connect(endBtn_, &QPushButton::clicked, this, [this]() { EndProgram(); });
+        connect(createBtn_, &QPushButton::clicked, this,
+                [this]() { QDesktopServices::openUrl(QUrl(U("https://live.nicovideo.jp/create"))); });
+        connect(editBtn_, &QPushButton::clicked, this, [this]() {
+            if (!programId_.empty())
+                QDesktopServices::openUrl(
+                    QUrl(U("https://live.nicovideo.jp/edit/") + QString::fromStdString(programId_)));
+        });
+        connect(startBtn_, &QPushButton::clicked, this, [this]() { StartProgram(); });
         connect(loginBtn_, &QPushButton::clicked, this, [this]() { EditSession(); });
 
         connect(&pollTimer_, &QTimer::timeout, this, [this]() { Poll(); });
@@ -463,6 +485,8 @@ private:
         }
         extendNowBtn_->setEnabled(!session_.empty() && status_ == "onAir" && !busy_);
         endBtn_->setEnabled(!session_.empty() && (status_ == "onAir" || status_ == "test") && !busy_);
+        editBtn_->setEnabled(!programId_.empty() && status_ != "end");
+        startBtn_->setEnabled(!session_.empty() && status_ == "test" && !busy_);
         UpdateTime();
     }
 
@@ -535,6 +559,40 @@ private:
             SetStatus(QString());
         }
         UpdateView();
+    }
+
+    void StartProgram()
+    {
+        if (session_.empty() || programId_.empty() || busy_ || status_ != "test")
+            return;
+        const QString question = U("ニコ生の番組を放送開始しますか？\n\n") + QString::fromStdString(programId_) + U("\n") +
+                                 QString::fromUtf8(title_.c_str()) +
+                                 U("\n\n※ 同時配信のニコ生への送信が ON になっているか確認してください。");
+        if (QMessageBox::question(this, U("番組開始"), question, QMessageBox::Yes | QMessageBox::No,
+                                  QMessageBox::No) != QMessageBox::Yes)
+            return;
+        busy_ = true;
+        UpdateView();
+        QPointer<NicoliveWidget> self(this);
+        std::thread([self, session = session_, programId = programId_]() {
+            std::string body = json{{"state", "on_air"}}.dump();
+            auto r = HttpRequest("PUT", "/watch/" + programId + "/segment", session, &body);
+            bool ok = r.error.empty() && r.status >= 200 && r.status < 300;
+            std::string why = !r.error.empty() ? r.error : "HTTP " + std::to_string(r.status);
+            GetGlobalService().RunInUIThread([self, ok, why]() {
+                if (!self)
+                    return;
+                self->busy_ = false;
+                if (ok) {
+                    self->SetStatus(U("放送を開始しました"));
+                    blog(LOG_INFO, TAG "nicolive: program started by user");
+                } else {
+                    self->SetStatus(U("放送を開始できませんでした：") + QString::fromStdString(why), true);
+                }
+                self->UpdateView();
+                self->Poll();
+            });
+        }).detach();
     }
 
     void EndProgram()
@@ -657,6 +715,9 @@ private:
     QPushButton* autoNextBtn_ = nullptr;
     QPushButton* extendNowBtn_ = nullptr;
     QPushButton* endBtn_ = nullptr;
+    QPushButton* createBtn_ = nullptr;
+    QPushButton* editBtn_ = nullptr;
+    QPushButton* startBtn_ = nullptr;
     QPushButton* loginBtn_ = nullptr;
     QTimer pollTimer_;
     QTimer tickTimer_;
