@@ -73,6 +73,8 @@ jobs:
 
   macos-build:
     name: Build for macOS 🍏
+    # macOS 版は使わないので止めている（Mac で使いたくなったら、この下の if: false の行を消す）
+    if: false
     runs-on: macos-26
     needs: check-event
     defaults:
