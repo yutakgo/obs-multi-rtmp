@@ -222,7 +222,7 @@ public:
         layout_->addWidget(allBtnContainer);
 
         // niconico live: auto extension / next program
-        layout_->addWidget(CreateNicoliveWidget(container_));
+        layout_->addWidget(CreateNicoliveWidget(container_, [this]() { return GetAllPushWidgets(); }));
 
         QObject::connect(startAllButton, &QPushButton::clicked, [this]() {
             for (auto x : GetAllPushWidgets())

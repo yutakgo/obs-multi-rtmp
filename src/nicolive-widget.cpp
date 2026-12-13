@@ -16,6 +16,8 @@
 #include <QCloseEvent>
 
 #include "obs-browser-panel.h"
+#include "push-widget.h"
+#include "output-config.h"
 
 #include <atomic>
 #include <cstring>
@@ -299,6 +301,8 @@ PollResult DoPoll(const std::string& session, bool autoExtend, int64_t lastTried
 struct Settings {
     bool autoExtend = false;
     bool autoNext = false;
+    bool linkNico = true;       // 番組の開始・終了とニコ生への送信を連動する
+    std::string nicoTargetId;  // ニコ生の配信先（空なら名前から自動で探す）
 };
 
 Settings LoadSettings()
@@ -311,6 +315,8 @@ Settings LoadSettings()
         if (j.is_object()) {
             s.autoExtend = j.value("autoExtend", false);
             s.autoNext = j.value("autoNext", false);
+            s.linkNico = j.value("linkNico", true);
+            s.nicoTargetId = j.value("nicoTargetId", "");
         }
     }
     return s;
@@ -319,7 +325,10 @@ Settings LoadSettings()
 void SaveSettings(const Settings& s)
 {
     EnsureConfigDir();
-    std::string text = json{{"autoExtend", s.autoExtend}, {"autoNext", s.autoNext}}.dump(2);
+    std::string text = json{{"autoExtend", s.autoExtend},
+                             {"autoNext", s.autoNext},
+                             {"linkNico", s.linkNico},
+                             {"nicoTargetId", s.nicoTargetId}}.dump(2);
     os_quick_write_utf8_file(ConfigFilePath(kSettingsFile).c_str(), text.c_str(), text.size(), false);
 }
 
@@ -420,11 +429,26 @@ private:
     QCefWidget* browser_ = nullptr;
 };
 
+// 開くときに一覧を読み直すコンボボックス
+class RefreshingComboBox : public QComboBox {
+public:
+    explicit RefreshingComboBox(QWidget* parent) : QComboBox(parent) {}
+    std::function<void()> onBeforePopup;
+
+    void showPopup() override
+    {
+        if (onBeforePopup)
+            onBeforePopup();
+        QComboBox::showPopup();
+    }
+};
+
 // ---- パネル本体 ----
 
 class NicoliveWidget : public QGroupBox {
 public:
-    explicit NicoliveWidget(QWidget* parent) : QGroupBox(U("ニコ生"), parent)
+    NicoliveWidget(QWidget* parent, std::function<std::list<PushWidget*>()> getTargets)
+        : QGroupBox(U("ニコ生"), parent), getTargets_(std::move(getTargets))
     {
         settings_ = LoadSettings();
         session_ = LoadSession();
@@ -481,6 +505,26 @@ public:
                                "QPushButton:hover { background-color: #3a1f24; border: 1px solid #ff6b6b; }"
                                "QPushButton:disabled { color: #55586a; border: 1px solid #44475a; }");
         layout->addWidget(endBtn_);
+
+        auto linkRow = new QHBoxLayout();
+        linkBox_ = new QCheckBox(U("送信と連動"), this);
+        linkBox_->setToolTip(U("番組開始でニコ生への送信を ON、番組終了で OFF にします"));
+        linkRow->addWidget(linkBox_);
+        targetBox_ = new RefreshingComboBox(this);
+        targetBox_->setToolTip(U("ニコ生の配信先（同時配信の中から選びます）"));
+        targetBox_->onBeforePopup = [this]() { RefreshTargets(); };
+        linkRow->addWidget(targetBox_, 1);
+        layout->addLayout(linkRow);
+        linkBox_->setChecked(settings_.linkNico);
+        connect(linkBox_, &QCheckBox::toggled, this, [this](bool on) {
+            settings_.linkNico = on;
+            SaveSettings(settings_);
+        });
+        connect(targetBox_, qOverload<int>(&QComboBox::activated), this, [this](int index) {
+            settings_.nicoTargetId = targetBox_->itemData(index).toString().toStdString();
+            SaveSettings(settings_);
+        });
+        QTimer::singleShot(1000, this, [this]() { RefreshTargets(); });
 
         autoExtendBtn_->setChecked(settings_.autoExtend);
         autoNextBtn_->setChecked(settings_.autoNext);
@@ -628,6 +672,12 @@ private:
             SetStatus(U("番組を作成しました：") + QString::fromStdString(pr.programId));
             pageDialog_->close();
         }
+        // 番組が（時間切れなどで）終わったら、知らせて、連動 ON なら送信も止める
+        if (status_ == "onAir" && !programId_.empty() &&
+            (pr.programId != programId_ || pr.status == "end")) {
+            NicoliveAlert("ニコ生の番組が終了しました");
+            StopNicoTargetIfLinked();
+        }
         programId_ = pr.programId;
         title_ = pr.title;
         if (pr.status == "onAir" || pr.status == "test")
@@ -660,12 +710,29 @@ private:
             return;
         const QString question = U("ニコ生の番組を放送開始しますか？\n\n") + QString::fromStdString(programId_) + U("\n") +
                                  QString::fromUtf8(title_.c_str()) +
-                                 U("\n\n※ 同時配信のニコ生への送信が ON になっているか確認してください。");
+                                 (settings_.linkNico ? U("\n\n※ ニコ生への送信も自動で ON にします。")
+                                                     : U("\n\n※ 同時配信のニコ生への送信が ON になっているか確認してください。"));
         if (QMessageBox::question(this, U("番組開始"), question, QMessageBox::Yes | QMessageBox::No,
                                   QMessageBox::No) != QMessageBox::Yes)
             return;
         busy_ = true;
         UpdateView();
+
+        // 連動 ON なら、先にニコ生への送信を始めて、映像が届くのを少し待ってから放送開始する
+        PushWidget* target = settings_.linkNico ? FindNicoTarget() : nullptr;
+        if (target && !target->IsBusy()) {
+            target->StartStreaming();
+            SetStatus(U("ニコ生への送信を始めました。5秒後に放送を開始します…"));
+            QTimer::singleShot(5000, this, [this]() { DoStartProgram(); });
+            return;
+        }
+        if (settings_.linkNico && !target)
+            SetStatus(U("ニコ生の配信先が見つからないので、送信は連動しません"), true);
+        DoStartProgram();
+    }
+
+    void DoStartProgram()
+    {
         QPointer<NicoliveWidget> self(this);
         std::thread([self, session = session_, programId = programId_]() {
             std::string body = json{{"state", "on_air"}}.dump();
@@ -694,7 +761,8 @@ private:
             return;
         const QString question = U("ニコ生の番組を終了しますか？\n\n") + QString::fromStdString(programId_) + U("\n") +
                                  QString::fromUtf8(title_.c_str()) +
-                                 U("\n\n※ 同時配信の送信は止まりません。必要なら別に停止してください。");
+                                 (settings_.linkNico ? U("\n\n※ ニコ生への送信も自動で OFF にします（他の配信先はそのまま）。")
+                                                     : U("\n\n※ 同時配信の送信は止まりません。必要なら別に停止してください。"));
         if (QMessageBox::question(this, U("番組を終了"), question, QMessageBox::Yes | QMessageBox::No,
                                   QMessageBox::No) != QMessageBox::Yes)
             return;
@@ -712,6 +780,7 @@ private:
                 self->busy_ = false;
                 if (ok) {
                     self->SetStatus(U("番組を終了しました"));
+                    self->StopNicoTargetIfLinked();
                     blog(LOG_INFO, TAG "nicolive: program ended by user");
                 } else {
                     self->SetStatus(U("番組を終了できませんでした：") + QString::fromStdString(why), true);
@@ -812,6 +881,64 @@ private:
     QPushButton* editBtn_ = nullptr;
     QPushButton* startBtn_ = nullptr;
     QPushButton* loginBtn_ = nullptr;
+    // ---- 同時配信との連動 ----
+
+    void RefreshTargets()
+    {
+        if (!getTargets_)
+            return;
+        targetBox_->blockSignals(true);
+        targetBox_->clear();
+        targetBox_->addItem(U("自動（名前に nico / ニコ を含む配信先）"), QString());
+        int select = 0;
+        for (auto w : getTargets_()) {
+            auto cfg = w ? w->GetTargetConfig() : nullptr;
+            if (!cfg)
+                continue;
+            targetBox_->addItem(QString::fromStdString(cfg->name), QString::fromStdString(w->GetTargetId()));
+            if (w->GetTargetId() == settings_.nicoTargetId)
+                select = targetBox_->count() - 1;
+        }
+        targetBox_->setCurrentIndex(select);
+        targetBox_->blockSignals(false);
+    }
+
+    PushWidget* FindNicoTarget()
+    {
+        if (!getTargets_)
+            return nullptr;
+        auto targets = getTargets_();
+        if (!settings_.nicoTargetId.empty()) {
+            for (auto w : targets) {
+                if (w && w->GetTargetId() == settings_.nicoTargetId)
+                    return w;
+            }
+        }
+        for (auto w : targets) {
+            auto cfg = w ? w->GetTargetConfig() : nullptr;
+            if (!cfg)
+                continue;
+            QString name = QString::fromStdString(cfg->name).toLower();
+            if (name.contains(U("nico")) || name.contains(U("ニコ")))
+                return w;
+        }
+        return nullptr;
+    }
+
+    void StopNicoTargetIfLinked()
+    {
+        if (!settings_.linkNico)
+            return;
+        PushWidget* target = FindNicoTarget();
+        if (target && target->IsBusy()) {
+            target->StopStreaming();
+            SetStatus(statusLabel_->text() + U("（ニコ生への送信も止めました）"));
+        }
+    }
+
+    std::function<std::list<PushWidget*>()> getTargets_;
+    QCheckBox* linkBox_ = nullptr;
+    RefreshingComboBox* targetBox_ = nullptr;
     QTimer pollTimer_;
     QPointer<QDialog> pageDialog_;
     bool creating_ = false;
@@ -821,7 +948,7 @@ private:
 
 } // namespace
 
-QWidget* CreateNicoliveWidget(QWidget* parent)
+QWidget* CreateNicoliveWidget(QWidget* parent, std::function<std::list<PushWidget*>()> getTargets)
 {
-    return new NicoliveWidget(parent);
+    return new NicoliveWidget(parent, std::move(getTargets));
 }

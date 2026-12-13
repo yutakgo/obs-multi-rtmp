@@ -93,6 +93,7 @@ struct CommentSettings {
     std::string twitchClientId;
     int postTarget = 0; // 0=ニコ生 1=Twitch 2=両方
     std::string youtubeUrl;
+    bool alertVoice = true;
 };
 
 CommentSettings LoadSettings()
@@ -112,6 +113,7 @@ CommentSettings LoadSettings()
             s.twitchClientId = j.value("twitchClientId", "");
             s.postTarget = j.value("postTarget", 0);
             s.youtubeUrl = j.value("youtubeUrl", "");
+            s.alertVoice = j.value("alertVoice", true);
         }
     }
     return s;
@@ -121,7 +123,7 @@ void SaveSettings(const CommentSettings& s)
 {
     EnsureConfigDir();
     std::string text = json{{"readAloud", s.readAloud}, {"speaker", s.speaker}, {"speed", s.speed}, {"volume", s.volume}, {"readOperator", s.readOperator}, {"twitchChannel", s.twitchChannel},
-                            {"twitchClientId", s.twitchClientId}, {"postTarget", s.postTarget}, {"youtubeUrl", s.youtubeUrl}}.dump(2);
+                            {"twitchClientId", s.twitchClientId}, {"postTarget", s.postTarget}, {"youtubeUrl", s.youtubeUrl}, {"alertVoice", s.alertVoice}}.dump(2);
     os_quick_write_utf8_file(ConfigFilePath(kSettingsFile).c_str(), text.c_str(), text.size(), false);
 }
 
@@ -503,6 +505,18 @@ public:
         if (queue_.size() >= kMaxQueue)
             queue_.pop_front();
         queue_.push_back({std::move(text), speaker, speed, volume});
+        if (!started_) {
+            started_ = true;
+            std::thread([this]() { Loop(); }).detach();
+        }
+        cv_.notify_one();
+    }
+
+    // お知らせは待ち行列の先頭に入れて、すぐ読む
+    void PushFront(std::string text, int speaker, double speed, double volume)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        queue_.push_front({std::move(text), speaker, speed, volume});
         if (!started_) {
             started_ = true;
             std::thread([this]() { Loop(); }).detach();
@@ -1104,6 +1118,9 @@ public:
         readOperatorBox_->setToolTip(U("放送者コメントや、ここから Twitch に送ったコメントも読み上げます"));
         row2->addWidget(readOperatorBox_);
         row2->addStretch(1);
+        alertBox_ = new QCheckBox(U("トラブルを声で"), this);
+        alertBox_->setToolTip(U("同時配信が切れた・つながらない・再接続した、ニコ生の番組が終わった、などを声で知らせます"));
+        row2->addWidget(alertBox_);
         auto clearBtn = new QPushButton(U("クリア"), this);
         clearBtn->setToolTip(U("表示中のコメントと、読み上げ待ちのコメントを消します"));
         row2->addWidget(clearBtn);
@@ -1209,6 +1226,7 @@ public:
         speedBox_->setValue(settings_.speed);
         volumeBox_->setValue(settings_.volume);
         readOperatorBox_->setChecked(settings_.readOperator);
+        alertBox_->setChecked(settings_.alertVoice);
         UpdateReadBtn();
 
         connect(readBtn_, &QPushButton::toggled, this, [this](bool on) {
@@ -1230,6 +1248,10 @@ public:
         });
         connect(volumeBox_, qOverload<double>(&QDoubleSpinBox::valueChanged), this, [this](double v) {
             settings_.volume = v;
+            SaveSettings(settings_);
+        });
+        connect(alertBox_, &QCheckBox::toggled, this, [this](bool on) {
+            settings_.alertVoice = on;
             SaveSettings(settings_);
         });
         connect(readOperatorBox_, &QCheckBox::toggled, this, [this](bool on) {
@@ -1337,6 +1359,16 @@ public:
             bar->setValue(bar->maximum());
         else
             bar->setValue(keep);
+    }
+
+    void Alert(const QString& text)
+    {
+        const QString time = QTime::currentTime().toString("HH:mm");
+        Append(U("<span style='color:#ff6b6b; font-weight:bold;'>【配信】") + text.toHtmlEscaped() +
+               U("</span> <span style='color:#6272a4; font-size:small;'>") + time + U("</span>"));
+        if (settings_.alertVoice)
+            Tts::Get().PushFront(text.toStdString(), settings_.speaker, settings_.speed,
+                                 (std::max)(settings_.volume, 0.3));
     }
 
     void SetTwitchStatus(const QString& text) { twitchStatus_->setText(text); }
@@ -1644,6 +1676,7 @@ private:
     QDoubleSpinBox* speedBox_ = nullptr;
     QDoubleSpinBox* volumeBox_ = nullptr;
     QCheckBox* readOperatorBox_ = nullptr;
+    QCheckBox* alertBox_ = nullptr;
     QLabel* statusLabel_ = nullptr;
     QPlainTextEdit* log_ = nullptr;
     QLineEdit* twitchEdit_ = nullptr;
@@ -1716,6 +1749,13 @@ void Tts::ReportError(const std::string& error)
 QWidget* CreateNicoliveCommentDock()
 {
     return new CommentDock();
+}
+
+void NicoliveAlert(const std::string& text)
+{
+    blog(LOG_INFO, TAG "alert: %s", text.c_str());
+    if (g_dock)
+        g_dock->Alert(QString::fromStdString(text));
 }
 
 void NicoliveCommentsSetProgram(const std::string& programId, const std::string& viewUri,
