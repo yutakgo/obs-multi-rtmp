@@ -12,6 +12,10 @@
 #include <QPointer>
 #include <QDesktopServices>
 #include <QUrl>
+#include <QDialog>
+#include <QCloseEvent>
+
+#include "obs-browser-panel.h"
 
 #include <atomic>
 #include <cstring>
@@ -360,6 +364,62 @@ QString FormatClock(int64_t epoch)
     return QDateTime::fromSecsSinceEpoch(epoch).toString("HH:mm");
 }
 
+// ---- OBS の中のブラウザで番組作成・編集ページを開く ----
+
+QCef* GetCef()
+{
+    static QCef* cef = nullptr;
+    static bool tried = false;
+    if (!tried) {
+        tried = true;
+        cef = obs_browser_init_panel_lite();
+        if (cef && !cef->init_browser())
+            cef = nullptr;
+        if (cef)
+            cef->wait_for_browser_init();
+    }
+    return cef;
+}
+
+QCefCookieManager* GetCookieManager(QCef* cef)
+{
+    // ログイン状態はこのプラグイン専用の保存場所に残る（一度ログインすれば次からは不要）
+    static QCefCookieManager* manager = nullptr;
+    if (!manager && cef)
+        manager = cef->create_cookie_manager("obs-multi-rtmp_nicolive", true);
+    return manager;
+}
+
+class NicoBrowserDialog : public QDialog {
+public:
+    NicoBrowserDialog(QWidget* parent, QCef* cef, const QString& title, const std::string& url) : QDialog(parent)
+    {
+        setWindowTitle(title);
+        setAttribute(Qt::WA_DeleteOnClose);
+        resize(960, 860);
+        auto layout = new QVBoxLayout(this);
+        layout->setContentsMargins(0, 0, 0, 0);
+        browser_ = cef->create_widget(this, url, GetCookieManager(cef));
+        layout->addWidget(browser_, 1);
+        auto closeBtn = new QPushButton(U("閉じる"), this);
+        layout->addWidget(closeBtn);
+        connect(closeBtn, &QPushButton::clicked, this, [this]() { close(); });
+    }
+
+protected:
+    void closeEvent(QCloseEvent* event) override
+    {
+        if (browser_) {
+            browser_->closeBrowser();
+            browser_ = nullptr;
+        }
+        QDialog::closeEvent(event);
+    }
+
+private:
+    QCefWidget* browser_ = nullptr;
+};
+
 // ---- パネル本体 ----
 
 class NicoliveWidget : public QGroupBox {
@@ -440,12 +500,12 @@ public:
         });
         connect(extendNowBtn_, &QPushButton::clicked, this, [this]() { ExtendNow(); });
         connect(endBtn_, &QPushButton::clicked, this, [this]() { EndProgram(); });
-        connect(createBtn_, &QPushButton::clicked, this,
-                [this]() { QDesktopServices::openUrl(QUrl(U("https://live.nicovideo.jp/create"))); });
+        connect(createBtn_, &QPushButton::clicked, this, [this]() {
+            OpenNicoPage(U("ニコ生 番組作成"), "https://live.nicovideo.jp/create", true);
+        });
         connect(editBtn_, &QPushButton::clicked, this, [this]() {
             if (!programId_.empty())
-                QDesktopServices::openUrl(
-                    QUrl(U("https://live.nicovideo.jp/edit/") + QString::fromStdString(programId_)));
+                OpenNicoPage(U("ニコ生 番組編集"), "https://live.nicovideo.jp/edit/" + programId_, false);
         });
         connect(startBtn_, &QPushButton::clicked, this, [this]() { StartProgram(); });
         connect(loginBtn_, &QPushButton::clicked, this, [this]() { EditSession(); });
@@ -521,6 +581,33 @@ private:
         }).detach();
     }
 
+    // 番組作成・編集ページを OBS の中で開く（開けないときは普段のブラウザで開く）
+    void OpenNicoPage(const QString& title, const std::string& url, bool creating)
+    {
+        if (pageDialog_) {
+            pageDialog_->raise();
+            pageDialog_->activateWindow();
+            return;
+        }
+        QCef* cef = GetCef();
+        if (!cef) {
+            QDesktopServices::openUrl(QUrl(QString::fromStdString(url)));
+            return;
+        }
+        auto dialog = new NicoBrowserDialog(this, cef, title, url);
+        pageDialog_ = dialog;
+        creating_ = creating;
+        programIdBeforeCreate_ = programId_;
+        // 開いている間は番組の確認を早めて、作成・編集を早く反映する
+        pollTimer_.setInterval(5000);
+        connect(dialog, &QObject::destroyed, this, [this]() {
+            creating_ = false;
+            pollTimer_.setInterval(kPollIntervalMs);
+            Poll();
+        });
+        dialog->show();
+    }
+
     void OnPollResult(const PollResult& pr)
     {
         busy_ = false;
@@ -535,6 +622,12 @@ private:
             return;
         }
 
+        // 作成ページで新しい番組ができたら、ページを自動で閉じる
+        if (creating_ && pageDialog_ && !pr.programId.empty() && pr.programId != programIdBeforeCreate_) {
+            creating_ = false;
+            SetStatus(U("番組を作成しました：") + QString::fromStdString(pr.programId));
+            pageDialog_->close();
+        }
         programId_ = pr.programId;
         title_ = pr.title;
         if (pr.status == "onAir" || pr.status == "test")
@@ -720,6 +813,9 @@ private:
     QPushButton* startBtn_ = nullptr;
     QPushButton* loginBtn_ = nullptr;
     QTimer pollTimer_;
+    QPointer<QDialog> pageDialog_;
+    bool creating_ = false;
+    std::string programIdBeforeCreate_;
     QTimer tickTimer_;
 };
 

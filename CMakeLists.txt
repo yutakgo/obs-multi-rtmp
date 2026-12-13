@@ -63,6 +63,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
   ./src/nicolive-http.cpp
   ./src/nicolive-comments.h
   ./src/nicolive-comments.cpp
+  ./src/obs-browser-panel.h
 )
 
 target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
