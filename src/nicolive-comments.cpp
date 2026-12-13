@@ -1369,21 +1369,22 @@ body.nobadge .b{display:none}
 const P=new URLSearchParams(location.search);
 const MAX=+(P.get('max')||10), LIFE=+(P.get('life')||0)*1000;
 if(P.get('size'))document.documentElement.style.setProperty('--size',P.get('size')+'px');
-const list=document.getElementById('list');let last=-1,reset=null;
+const list=document.getElementById('list');let last=-1,reset=null;const shown=new Map();
 const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const CLS={nico:'nico',twitch:'tw',youtube:'yt'},LAB={nico:'ニコ',twitch:'Tw',youtube:'YT'};
 async function tick(){
  try{
   const d=await (await fetch('comments.json?t='+Date.now(),{cache:'no-store'})).json();
-  if(d.reset!==reset){reset=d.reset;list.innerHTML='';last=-1;}
+  if(d.reset!==reset){reset=d.reset;list.innerHTML='';last=-1;shown.clear();}
   document.body.classList.toggle('nobadge',d.badge===false);
   for(const c of d.items){
-   if(c.id<=last)continue;last=c.id;
-   const e=document.createElement('div');e.className='c'+(c.self?' self':'');
+   if(c.id<=last){const o=shown.get(c.id);if(o){const n=o.querySelector('.n');if(n&&n.textContent!==c.name)n.textContent=c.name;}continue;}
+   last=c.id;
+   const e=document.createElement('div');e.className='c'+(c.self?' self':'');shown.set(c.id,e);
    e.innerHTML='<span class="b '+(CLS[c.p]||'nico')+'">'+(LAB[c.p]||'')+'</span><span class="n">'+esc(c.name)+'</span>'+esc(c.text);
    list.appendChild(e);
-   if(LIFE)setTimeout(()=>{e.classList.add('out');setTimeout(()=>e.remove(),700)},LIFE);
-   while(list.children.length>MAX)list.firstChild.remove();
+   if(LIFE)setTimeout(()=>{e.classList.add('out');setTimeout(()=>{e.remove();shown.delete(c.id);},700)},LIFE);
+   while(list.children.length>MAX){shown.forEach((v,k)=>{if(v===list.firstChild)shown.delete(k);});list.firstChild.remove();}
   }
  }catch(e){}
  setTimeout(tick,700);
