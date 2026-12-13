@@ -98,6 +98,7 @@ struct CommentSettings {
     int postTarget = 0; // 0=ニコ生 1=Twitch 2=YouTube 3=すべて
     std::string youtubeUrl;
     bool alertVoice = true;
+    bool overlayBadge = true;
 };
 
 CommentSettings LoadSettings()
@@ -118,6 +119,7 @@ CommentSettings LoadSettings()
             s.postTarget = j.value("postTarget2", 0);
             s.youtubeUrl = j.value("youtubeUrl", "");
             s.alertVoice = j.value("alertVoice", true);
+            s.overlayBadge = j.value("overlayBadge", true);
         }
     }
     return s;
@@ -127,7 +129,7 @@ void SaveSettings(const CommentSettings& s)
 {
     EnsureConfigDir();
     std::string text = json{{"readAloud", s.readAloud}, {"speaker", s.speaker}, {"speed", s.speed}, {"volume", s.volume}, {"readOperator", s.readOperator}, {"twitchChannel", s.twitchChannel},
-                            {"twitchClientId", s.twitchClientId}, {"postTarget2", s.postTarget}, {"youtubeUrl", s.youtubeUrl}, {"alertVoice", s.alertVoice}}.dump(2);
+                            {"twitchClientId", s.twitchClientId}, {"postTarget2", s.postTarget}, {"youtubeUrl", s.youtubeUrl}, {"alertVoice", s.alertVoice}, {"overlayBadge", s.overlayBadge}}.dump(2);
     os_quick_write_utf8_file(ConfigFilePath(kSettingsFile).c_str(), text.c_str(), text.size(), false);
 }
 
@@ -1358,6 +1360,7 @@ html,body{margin:0;background:transparent;overflow:hidden;font-family:"Noto Sans
 .nico{background:#d6d6d6;color:#1a1b26}.tw{background:#9146ff;color:#fff}.yt{background:#ff4e45;color:#fff}
 .n{color:#8be9fd;font-weight:bold;margin-right:8px}
 .self{border-left-color:#f1fa8c}.self .n{color:#f1fa8c}
+body.nobadge .b{display:none}
 @keyframes in{from{opacity:0;transform:translateX(-24px)}to{opacity:1;transform:none}}
 @keyframes out{to{opacity:0}}
 </style></head><body><div id="list"></div><script>
@@ -1371,6 +1374,7 @@ async function tick(){
  try{
   const d=await (await fetch('comments.json?t='+Date.now(),{cache:'no-store'})).json();
   if(d.reset!==reset){reset=d.reset;list.innerHTML='';last=-1;}
+  document.body.classList.toggle('nobadge',d.badge===false);
   for(const c of d.items){
    if(c.id<=last)continue;last=c.id;
    const e=document.createElement('div');e.className='c'+(c.self?' self':'');
@@ -1417,6 +1421,13 @@ public:
         Write();
     }
 
+    void SetBadge(bool on)
+    {
+        badge_ = on;
+        if (inited_)
+            Write();
+    }
+
     void Clear()
     {
         Init();
@@ -1431,7 +1442,7 @@ private:
         json arr = json::array();
         for (auto& it : items_)
             arr.push_back(it);
-        std::string text = json{{"reset", reset_}, {"items", arr}}.dump();
+        std::string text = json{{"reset", reset_}, {"badge", badge_}, {"items", arr}}.dump();
         os_quick_write_utf8_file_safe(ConfigFilePath("overlay/comments.json").c_str(), text.c_str(), text.size(),
                                       false, "tmp", nullptr);
     }
@@ -1439,6 +1450,7 @@ private:
     bool inited_ = false;
     int64_t nextId_ = 1;
     int64_t reset_ = 0;
+    bool badge_ = true;
     std::deque<json> items_;
 };
 
@@ -1616,6 +1628,16 @@ public:
         openYoutubeBtn_->setContextMenuPolicy(Qt::CustomContextMenu);
         linkRow->addWidget(openYoutubeBtn_);
         linkRow->addStretch(1);
+        auto badgeBox = new QCheckBox(U("マーク"), this);
+        badgeBox->setToolTip(U("配信画面のコメントの頭に、配信先のマーク（ニコ／Tw／YT）を付けます"));
+        badgeBox->setChecked(settings_.overlayBadge);
+        Overlay::Get().SetBadge(settings_.overlayBadge);
+        linkRow->addWidget(badgeBox);
+        connect(badgeBox, &QCheckBox::toggled, this, [this](bool on) {
+            settings_.overlayBadge = on;
+            SaveSettings(settings_);
+            Overlay::Get().SetBadge(on);
+        });
         auto overlayBtn = new QPushButton(U("画面表示"), this);
         overlayBtn->setToolTip(U("配信画面にコメントを出すためのファイルの場所をコピーします"));
         linkRow->addWidget(overlayBtn);
