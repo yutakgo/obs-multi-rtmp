@@ -92,6 +92,7 @@ struct CommentSettings {
     std::string twitchChannel;
     std::string twitchClientId;
     int postTarget = 0; // 0=ニコ生 1=Twitch 2=両方
+    std::string youtubeUrl;
 };
 
 CommentSettings LoadSettings()
@@ -110,6 +111,7 @@ CommentSettings LoadSettings()
             s.twitchChannel = j.value("twitchChannel", "");
             s.twitchClientId = j.value("twitchClientId", "");
             s.postTarget = j.value("postTarget", 0);
+            s.youtubeUrl = j.value("youtubeUrl", "");
         }
     }
     return s;
@@ -119,7 +121,7 @@ void SaveSettings(const CommentSettings& s)
 {
     EnsureConfigDir();
     std::string text = json{{"readAloud", s.readAloud}, {"speaker", s.speaker}, {"speed", s.speed}, {"volume", s.volume}, {"readOperator", s.readOperator}, {"twitchChannel", s.twitchChannel},
-                            {"twitchClientId", s.twitchClientId}, {"postTarget", s.postTarget}}.dump(2);
+                            {"twitchClientId", s.twitchClientId}, {"postTarget", s.postTarget}, {"youtubeUrl", s.youtubeUrl}}.dump(2);
     os_quick_write_utf8_file(ConfigFilePath(kSettingsFile).c_str(), text.c_str(), text.size(), false);
 }
 
@@ -1136,6 +1138,43 @@ public:
         twitchStatus_->setStyleSheet("color: #a9b1d6;");
         layout->addWidget(twitchStatus_);
 
+        auto linkRow = new QHBoxLayout();
+        linkRow->addWidget(new QLabel(U("配信ページ"), this));
+        openNicoBtn_ = new QPushButton(U("ニコ生"), this);
+        openNicoBtn_->setToolTip(U("放送中の番組ページを開きます"));
+        linkRow->addWidget(openNicoBtn_);
+        openTwitchBtn_ = new QPushButton(U("Twitch"), this);
+        openTwitchBtn_->setToolTip(U("Twitch のチャンネルページを開きます"));
+        linkRow->addWidget(openTwitchBtn_);
+        openYoutubeBtn_ = new QPushButton(U("YouTube"), this);
+        openYoutubeBtn_->setToolTip(U("YouTube のライブページを開きます（右クリックでチャンネルの URL を変更）"));
+        openYoutubeBtn_->setContextMenuPolicy(Qt::CustomContextMenu);
+        linkRow->addWidget(openYoutubeBtn_);
+        linkRow->addStretch(1);
+        layout->addLayout(linkRow);
+        connect(openNicoBtn_, &QPushButton::clicked, this, [this]() {
+            if (!g_programId.empty())
+                QDesktopServices::openUrl(
+                    QUrl(U("https://live.nicovideo.jp/watch/") + QString::fromStdString(g_programId)));
+        });
+        connect(openTwitchBtn_, &QPushButton::clicked, this, [this]() {
+            if (!settings_.twitchChannel.empty())
+                QDesktopServices::openUrl(
+                    QUrl(U("https://www.twitch.tv/") + QString::fromStdString(settings_.twitchChannel)));
+        });
+        connect(openYoutubeBtn_, &QPushButton::clicked, this, [this]() {
+            if (settings_.youtubeUrl.empty() && !AskYoutubeUrl())
+                return;
+            QString url = QString::fromStdString(settings_.youtubeUrl);
+            // チャンネルの URL なら、末尾に /live を付けると今のライブ配信が開く
+            if (!url.contains(U("watch?")) && !url.contains(U("youtu.be/")) && !url.endsWith(U("/live")))
+                url += U("/live");
+            QDesktopServices::openUrl(QUrl(url));
+        });
+        connect(openYoutubeBtn_, &QWidget::customContextMenuRequested, this, [this](const QPoint&) {
+            AskYoutubeUrl();
+        });
+
         log_ = new QPlainTextEdit(this);
         log_->setReadOnly(true);
         log_->setMaximumBlockCount(kMaxItems);
@@ -1216,6 +1255,7 @@ public:
             settings_.twitchChannel = channel;
             SaveSettings(settings_);
             StartTwitch();
+            UpdatePostEnabled();
         });
 
         g_dock = this;
@@ -1329,6 +1369,8 @@ public:
         const bool can = target == 0 ? nico : target == 1 ? twitch : (nico || twitch);
         postEdit_->setEnabled(can);
         postBtn_->setEnabled(can && !posting_);
+        openNicoBtn_->setEnabled(!g_programId.empty());
+        openTwitchBtn_->setEnabled(!settings_.twitchChannel.empty());
     }
 
     void SetTtsError(const QString& text)
@@ -1405,6 +1447,24 @@ private:
                 self->UpdatePostEnabled();
             });
         }).detach();
+    }
+
+    bool AskYoutubeUrl()
+    {
+        bool ok = false;
+        QString url = QInputDialog::getText(this, U("YouTube のチャンネル"),
+                                            U("YouTube のチャンネルの URL を貼り付けてください\n（例：https://www.youtube.com/@xxxx）"),
+                                            QLineEdit::Normal, QString::fromStdString(settings_.youtubeUrl), &ok)
+                          .trimmed();
+        if (!ok || url.isEmpty())
+            return false;
+        if (!url.startsWith(U("https://")) && !url.startsWith(U("http://")))
+            url = U("https://") + url;
+        while (url.endsWith('/'))
+            url.chop(1);
+        settings_.youtubeUrl = url.toStdString();
+        SaveSettings(settings_);
+        return true;
     }
 
     void UpdateTwitchLoginBtn()
@@ -1589,6 +1649,9 @@ private:
     QLineEdit* twitchEdit_ = nullptr;
     QPushButton* twitchLoginBtn_ = nullptr;
     QToolButton* twitchMenuBtn_ = nullptr;
+    QPushButton* openNicoBtn_ = nullptr;
+    QPushButton* openTwitchBtn_ = nullptr;
+    QPushButton* openYoutubeBtn_ = nullptr;
     QComboBox* postTarget_ = nullptr;
     QLabel* twitchStatus_ = nullptr;
     QLineEdit* postEdit_ = nullptr;
