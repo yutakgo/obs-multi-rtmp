@@ -1355,19 +1355,23 @@ const char* kOverlayHtml = R"HTML(<!doctype html>
 <html><head><meta charset="utf-8"><style>
 html,body{margin:0;background:transparent;overflow:hidden;font-family:"Noto Sans JP","Yu Gothic UI","Meiryo",sans-serif}
 #list{position:absolute;left:0;right:0;bottom:0;padding:12px;display:flex;flex-direction:column;gap:8px}
-.c{background:rgba(26,27,38,.80);border-left:4px solid #ff79c6;border-radius:10px;padding:8px 12px;color:#f8f8f2;
- font-size:var(--size,22px);line-height:1.45;word-break:break-word;box-shadow:0 0 14px rgba(255,121,198,.25);animation:in .3s ease-out}
+.c{position:relative;overflow:hidden;border-radius:10px;padding:8px 12px 8px 16px;color:#fff;
+ background:linear-gradient(90deg,rgba(48,26,72,.86),rgba(24,24,42,.82) 55%,rgba(18,40,58,.74));
+ font-size:var(--size,22px);line-height:1.45;word-break:break-word;animation:in .3s ease-out}
+.c::before{content:'';position:absolute;left:0;top:0;bottom:0;width:4px;background:linear-gradient(180deg,#ff79c6,#bd93f9 50%,#5aa9ff)}
+body.mono .c{background:rgba(18,20,28,.84)}
+body.mono .c::before{background:#3aa8ff}
 .c.out{animation:out .6s forwards}
 .b{display:inline-block;font-size:.6em;font-weight:bold;padding:1px 7px;border-radius:6px;margin-right:6px;vertical-align:middle}
 .nico{background:#d6d6d6;color:#1a1b26}.tw{background:#9146ff;color:#fff}.yt{background:#ff4e45;color:#fff}
-.n{color:#8be9fd;font-weight:bold;margin-right:8px}
-.self{border-left-color:#f1fa8c}.self .n{color:#f1fa8c}
+.n{color:#fff;font-weight:bold;margin-right:8px}
 body.nobadge .b{display:none}
 @keyframes in{from{opacity:0;transform:translateX(-24px)}to{opacity:1;transform:none}}
 @keyframes out{to{opacity:0}}
 </style></head><body><div id="list"></div><script>
 const P=new URLSearchParams(location.search);
 const MAX=+(P.get('max')||10), LIFE=+(P.get('life')||0)*1000;
+if(P.get('theme')==='mono')document.body.classList.add('mono');
 if(P.get('size'))document.documentElement.style.setProperty('--size',P.get('size')+'px');
 const list=document.getElementById('list');let last=-1,reset=null;const shown=new Map();
 const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
