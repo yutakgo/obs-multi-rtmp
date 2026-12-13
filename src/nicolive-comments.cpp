@@ -1808,7 +1808,7 @@ public:
                                                                               : "nico";
             std::string name = c.name;
             if (c.self || c.kind == Comment::Kind::Operator)
-                name = "Administer"; // 配信先ごとにアカウント名が違うので、自分のコメントは名前をそろえる
+                name = "ずんだ"; // 配信先ごとにアカウント名が違うので、自分のコメントは名前をそろえる
             else if (name.empty())
                 name = c.user.empty() ? std::string("匿名") : QString::fromStdString(c.user).left(10).toStdString();
             Overlay::Get().Add(platform, name, c.content, c.self || c.kind == Comment::Kind::Operator);
