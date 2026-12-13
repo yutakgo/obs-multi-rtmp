@@ -9,6 +9,8 @@
 #include <QDesktopServices>
 #include <QInputDialog>
 #include <QLineEdit>
+#include <QMenu>
+#include <QToolButton>
 #include <QUrl>
 #include <QPlainTextEdit>
 #include <QGraphicsDropShadowEffect>
@@ -1118,6 +1120,16 @@ public:
         twitchRow->addWidget(twitchEdit_, 1);
         twitchLoginBtn_ = new QPushButton(this);
         twitchRow->addWidget(twitchLoginBtn_);
+        // ログイン中はログアウトを「…」メニューの中にしまっておく（押し間違い防止）
+        twitchMenuBtn_ = new QToolButton(this);
+        twitchMenuBtn_->setText(U("…"));
+        twitchMenuBtn_->setToolTip(U("Twitch のアカウント"));
+        twitchMenuBtn_->setPopupMode(QToolButton::InstantPopup);
+        auto twitchMenu = new QMenu(twitchMenuBtn_);
+        auto logoutAction = twitchMenu->addAction(U("Twitch からログアウト…"));
+        twitchMenuBtn_->setMenu(twitchMenu);
+        twitchRow->addWidget(twitchMenuBtn_);
+        connect(logoutAction, &QAction::triggered, this, [this]() { TwitchLoginOrLogout(); });
         layout->addLayout(twitchRow);
 
         twitchStatus_ = new QLabel(this);
@@ -1398,8 +1410,10 @@ private:
     void UpdateTwitchLoginBtn()
     {
         const bool loggedIn = !GetAuth().access.empty();
-        twitchLoginBtn_->setText(U(loggedIn ? "ログアウト" : "ログイン"));
-        twitchLoginBtn_->setToolTip(U(loggedIn ? "Twitch のログインを解除します" : "Twitch にログインして、ここからコメントを送れるようにします"));
+        twitchLoginBtn_->setText(U("ログイン"));
+        twitchLoginBtn_->setToolTip(U("Twitch にログインして、ここからコメントを送れるようにします"));
+        twitchLoginBtn_->setVisible(!loggedIn);
+        twitchMenuBtn_->setVisible(loggedIn);
     }
 
     void TwitchLoginOrLogout()
@@ -1574,6 +1588,7 @@ private:
     QPlainTextEdit* log_ = nullptr;
     QLineEdit* twitchEdit_ = nullptr;
     QPushButton* twitchLoginBtn_ = nullptr;
+    QToolButton* twitchMenuBtn_ = nullptr;
     QComboBox* postTarget_ = nullptr;
     QLabel* twitchStatus_ = nullptr;
     QLineEdit* postEdit_ = nullptr;
