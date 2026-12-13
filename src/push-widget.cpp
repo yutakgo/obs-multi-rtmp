@@ -10,6 +10,7 @@
 #include "push-widget.h"
 #include "output-config.h"
 #include "protocols.h"
+#include "nicolive-comments.h"
 
 #include "obs.hpp"
 #include <QGraphicsDropShadowEffect>
@@ -1265,6 +1266,8 @@ public:
     void OnReconnect() override
     {
         RunInUIThread([this]() {
+            if (!isReconnecting_)
+                NicoliveAlert(config_->name + " の配信が途切れました。再接続しています");
             timer_->stop();
             isReconnecting_ = true;
 
@@ -1278,6 +1281,7 @@ public:
     void OnReconnected() override
     {
         RunInUIThread([this]() {
+            NicoliveAlert(config_->name + " に再接続しました");
             isReconnecting_ = false;
             btn_->setText(obs_module_text("Status.Stop"));
             btn_->setEnabled(true);
@@ -1304,6 +1308,12 @@ public:
     void OnStopped(int code) override
     {
         RunInUIThread([this, code]() {
+            if (code != 0) {
+                if (isConnecting_)
+                    NicoliveAlert(config_->name + " に接続できませんでした");
+                else
+                    NicoliveAlert(config_->name + " の配信が止まりました");
+            }
             ReleaseOutputSceneView();
 
             // Cleared on the UI thread, together with the rest of the
