@@ -401,6 +401,13 @@ public:
         buttons->addWidget(loginBtn_);
         layout->addLayout(buttons);
 
+        endBtn_ = new QPushButton(U("番組を終了"), this);
+        endBtn_->setToolTip(U("ニコ生の番組を終了します（確認が出ます）"));
+        endBtn_->setStyleSheet("QPushButton { color: #ff6b6b; border: 1px solid #a04848; border-radius: 6px; padding: 4px 10px; }"
+                               "QPushButton:hover { background-color: #3a1f24; border: 1px solid #ff6b6b; }"
+                               "QPushButton:disabled { color: #55586a; border: 1px solid #44475a; }");
+        layout->addWidget(endBtn_);
+
         autoExtendBtn_->setChecked(settings_.autoExtend);
         autoNextBtn_->setChecked(settings_.autoNext);
         UpdateToggleTexts();
@@ -418,6 +425,7 @@ public:
             UpdateToggleTexts();
         });
         connect(extendNowBtn_, &QPushButton::clicked, this, [this]() { ExtendNow(); });
+        connect(endBtn_, &QPushButton::clicked, this, [this]() { EndProgram(); });
         connect(loginBtn_, &QPushButton::clicked, this, [this]() { EditSession(); });
 
         connect(&pollTimer_, &QTimer::timeout, this, [this]() { Poll(); });
@@ -454,6 +462,7 @@ private:
                                    QString::fromUtf8(title_.c_str()));
         }
         extendNowBtn_->setEnabled(!session_.empty() && status_ == "onAir" && !busy_);
+        endBtn_->setEnabled(!session_.empty() && (status_ == "onAir" || status_ == "test") && !busy_);
         UpdateTime();
     }
 
@@ -526,6 +535,40 @@ private:
             SetStatus(QString());
         }
         UpdateView();
+    }
+
+    void EndProgram()
+    {
+        if (session_.empty() || programId_.empty() || busy_)
+            return;
+        const QString question = U("ニコ生の番組を終了しますか？\n\n") + QString::fromStdString(programId_) + U("\n") +
+                                 QString::fromUtf8(title_.c_str()) +
+                                 U("\n\n※ 同時配信の送信は止まりません。必要なら別に停止してください。");
+        if (QMessageBox::question(this, U("番組を終了"), question, QMessageBox::Yes | QMessageBox::No,
+                                  QMessageBox::No) != QMessageBox::Yes)
+            return;
+        busy_ = true;
+        UpdateView();
+        QPointer<NicoliveWidget> self(this);
+        std::thread([self, session = session_, programId = programId_]() {
+            std::string body = json{{"state", "end"}}.dump();
+            auto r = HttpRequest("PUT", "/watch/" + programId + "/segment", session, &body);
+            bool ok = r.error.empty() && r.status >= 200 && r.status < 300;
+            std::string why = !r.error.empty() ? r.error : "HTTP " + std::to_string(r.status);
+            GetGlobalService().RunInUIThread([self, ok, why]() {
+                if (!self)
+                    return;
+                self->busy_ = false;
+                if (ok) {
+                    self->SetStatus(U("番組を終了しました"));
+                    blog(LOG_INFO, TAG "nicolive: program ended by user");
+                } else {
+                    self->SetStatus(U("番組を終了できませんでした：") + QString::fromStdString(why), true);
+                }
+                self->UpdateView();
+                self->Poll();
+            });
+        }).detach();
     }
 
     void ExtendNow()
@@ -613,6 +656,7 @@ private:
     QPushButton* autoExtendBtn_ = nullptr;
     QPushButton* autoNextBtn_ = nullptr;
     QPushButton* extendNowBtn_ = nullptr;
+    QPushButton* endBtn_ = nullptr;
     QPushButton* loginBtn_ = nullptr;
     QTimer pollTimer_;
     QTimer tickTimer_;
