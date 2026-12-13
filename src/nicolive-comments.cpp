@@ -99,6 +99,7 @@ struct CommentSettings {
     std::string youtubeUrl;
     bool alertVoice = true;
     bool overlayBadge = true;
+    std::string overlaySelfName = "ずんだ";
 };
 
 CommentSettings LoadSettings()
@@ -120,6 +121,7 @@ CommentSettings LoadSettings()
             s.youtubeUrl = j.value("youtubeUrl", "");
             s.alertVoice = j.value("alertVoice", true);
             s.overlayBadge = j.value("overlayBadge", true);
+            s.overlaySelfName = j.value("overlaySelfName", std::string("ずんだ"));
         }
     }
     return s;
@@ -129,7 +131,7 @@ void SaveSettings(const CommentSettings& s)
 {
     EnsureConfigDir();
     std::string text = json{{"readAloud", s.readAloud}, {"speaker", s.speaker}, {"speed", s.speed}, {"volume", s.volume}, {"readOperator", s.readOperator}, {"twitchChannel", s.twitchChannel},
-                            {"twitchClientId", s.twitchClientId}, {"postTarget2", s.postTarget}, {"youtubeUrl", s.youtubeUrl}, {"alertVoice", s.alertVoice}, {"overlayBadge", s.overlayBadge}}.dump(2);
+                            {"twitchClientId", s.twitchClientId}, {"postTarget2", s.postTarget}, {"youtubeUrl", s.youtubeUrl}, {"alertVoice", s.alertVoice}, {"overlayBadge", s.overlayBadge}, {"overlaySelfName", s.overlaySelfName}}.dump(2);
     os_quick_write_utf8_file(ConfigFilePath(kSettingsFile).c_str(), text.c_str(), text.size(), false);
 }
 
@@ -1421,6 +1423,14 @@ public:
         Write();
     }
 
+    // 自分のコメントに出す名前。変えると、もう出ている分も含めて切り替わる
+    void SetSelfName(const std::string& name)
+    {
+        selfName_ = name;
+        if (inited_)
+            Write();
+    }
+
     void SetBadge(bool on)
     {
         badge_ = on;
@@ -1440,8 +1450,11 @@ private:
     void Write()
     {
         json arr = json::array();
-        for (auto& it : items_)
+        for (auto it : items_) {
+            if (it.value("self", false) && !selfName_.empty())
+                it["name"] = selfName_;
             arr.push_back(it);
+        }
         std::string text = json{{"reset", reset_}, {"badge", badge_}, {"items", arr}}.dump();
         os_quick_write_utf8_file_safe(ConfigFilePath("overlay/comments.json").c_str(), text.c_str(), text.size(),
                                       false, "tmp", nullptr);
@@ -1451,6 +1464,7 @@ private:
     int64_t nextId_ = 1;
     int64_t reset_ = 0;
     bool badge_ = true;
+    std::string selfName_;
     std::deque<json> items_;
 };
 
@@ -1649,6 +1663,24 @@ public:
             SetStatus(U("画面表示用ファイルの場所をコピーしました。ブラウザソースの「ローカルファイル」に貼ってください"));
         });
         layout->addLayout(linkRow);
+
+        auto nameRow = new QHBoxLayout();
+        nameRow->addWidget(new QLabel(U("画面での自分の名前"), this));
+        selfNameEdit_ = new QLineEdit(this);
+        selfNameEdit_->setText(QString::fromStdString(settings_.overlaySelfName));
+        selfNameEdit_->setPlaceholderText(U("空なら各配信先のアカウント名"));
+        selfNameEdit_->setMaxLength(30);
+        nameRow->addWidget(selfNameEdit_, 1);
+        layout->addLayout(nameRow);
+        Overlay::Get().SetSelfName(settings_.overlaySelfName);
+        connect(selfNameEdit_, &QLineEdit::editingFinished, this, [this]() {
+            std::string name = selfNameEdit_->text().trimmed().toStdString();
+            if (name == settings_.overlaySelfName)
+                return;
+            settings_.overlaySelfName = name;
+            SaveSettings(settings_);
+            Overlay::Get().SetSelfName(name);
+        });
         connect(openNicoBtn_, &QPushButton::clicked, this, [this]() {
             if (!g_programId.empty())
                 QDesktopServices::openUrl(
@@ -1830,7 +1862,9 @@ public:
                                                                               : "nico";
             std::string name = c.name;
             if (c.self || c.kind == Comment::Kind::Operator)
-                name = "ずんだ"; // 配信先ごとにアカウント名が違うので、自分のコメントは名前をそろえる
+                // 配信先ごとにアカウント名が違うので、自分のコメントは名前をそろえる（空ならアカウント名のまま）
+                name = !settings_.overlaySelfName.empty() ? settings_.overlaySelfName
+                                                          : (c.name.empty() ? std::string("放送者") : c.name);
             else if (name.empty())
                 name = c.user.empty() ? std::string("匿名") : QString::fromStdString(c.user).left(10).toStdString();
             Overlay::Get().Add(platform, name, c.content, c.self || c.kind == Comment::Kind::Operator);
@@ -2408,6 +2442,7 @@ private:
     QPushButton* openTwitchBtn_ = nullptr;
     QPushButton* openYoutubeBtn_ = nullptr;
     QComboBox* postTarget_ = nullptr;
+    QLineEdit* selfNameEdit_ = nullptr;
     QLabel* ytStatus_ = nullptr;
     QPushButton* ytLoginBtn_ = nullptr;
     QToolButton* ytMenuBtn_ = nullptr;
