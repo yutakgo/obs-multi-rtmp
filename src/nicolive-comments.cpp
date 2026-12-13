@@ -27,6 +27,7 @@
 #include <atomic>
 #include <chrono>
 #include <ctime>
+#include <cstring>
 #include <condition_variable>
 #include <deque>
 #include <memory>
@@ -1344,6 +1345,103 @@ std::string YoutubeChatId(const std::shared_ptr<YoutubeSession>& s)
     return s->liveChatId;
 }
 
+// ---- 配信画面に出すコメント（OBS のブラウザソースで読む HTML と JSON を書き出す） ----
+
+const char* kOverlayHtml = R"HTML(<!doctype html>
+<html><head><meta charset="utf-8"><style>
+html,body{margin:0;background:transparent;overflow:hidden;font-family:"Noto Sans JP","Yu Gothic UI","Meiryo",sans-serif}
+#list{position:absolute;left:0;right:0;bottom:0;padding:12px;display:flex;flex-direction:column;gap:8px}
+.c{background:rgba(26,27,38,.80);border-left:4px solid #ff79c6;border-radius:10px;padding:8px 12px;color:#f8f8f2;
+ font-size:var(--size,22px);line-height:1.45;word-break:break-word;box-shadow:0 0 14px rgba(255,121,198,.25);animation:in .3s ease-out}
+.c.out{animation:out .6s forwards}
+.b{display:inline-block;font-size:.6em;font-weight:bold;padding:1px 7px;border-radius:6px;margin-right:6px;vertical-align:middle}
+.nico{background:#d6d6d6;color:#1a1b26}.tw{background:#9146ff;color:#fff}.yt{background:#ff4e45;color:#fff}
+.n{color:#8be9fd;font-weight:bold;margin-right:8px}
+.self{border-left-color:#f1fa8c}.self .n{color:#f1fa8c}
+@keyframes in{from{opacity:0;transform:translateX(-24px)}to{opacity:1;transform:none}}
+@keyframes out{to{opacity:0}}
+</style></head><body><div id="list"></div><script>
+const P=new URLSearchParams(location.search);
+const MAX=+(P.get('max')||10), LIFE=+(P.get('life')||0)*1000;
+if(P.get('size'))document.documentElement.style.setProperty('--size',P.get('size')+'px');
+const list=document.getElementById('list');let last=-1,reset=null;
+const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const CLS={nico:'nico',twitch:'tw',youtube:'yt'},LAB={nico:'ニコ',twitch:'Tw',youtube:'YT'};
+async function tick(){
+ try{
+  const d=await (await fetch('comments.json?t='+Date.now(),{cache:'no-store'})).json();
+  if(d.reset!==reset){reset=d.reset;list.innerHTML='';last=-1;}
+  for(const c of d.items){
+   if(c.id<=last)continue;last=c.id;
+   const e=document.createElement('div');e.className='c'+(c.self?' self':'');
+   e.innerHTML='<span class="b '+(CLS[c.p]||'nico')+'">'+(LAB[c.p]||'')+'</span><span class="n">'+esc(c.name)+'</span>'+esc(c.text);
+   list.appendChild(e);
+   if(LIFE)setTimeout(()=>{e.classList.add('out');setTimeout(()=>e.remove(),700)},LIFE);
+   while(list.children.length>MAX)list.firstChild.remove();
+  }
+ }catch(e){}
+ setTimeout(tick,700);
+}
+tick();
+</script></body></html>
+)HTML";
+
+class Overlay {
+public:
+    static Overlay& Get()
+    {
+        static Overlay o;
+        return o;
+    }
+
+    std::string HtmlPath() { return ConfigFilePath("overlay/comments.html"); }
+
+    void Init()
+    {
+        if (inited_)
+            return;
+        inited_ = true;
+        os_mkdirs(ConfigFilePath("overlay").c_str());
+        // 更新で見た目が変わったときのため、起動のたびに書き直す
+        os_quick_write_utf8_file(HtmlPath().c_str(), kOverlayHtml, strlen(kOverlayHtml), false);
+        reset_ = (int64_t)time(nullptr) * 1000;
+        Write();
+    }
+
+    void Add(const std::string& platform, const std::string& name, const std::string& text, bool self)
+    {
+        Init();
+        items_.push_back(json{{"id", nextId_++}, {"p", platform}, {"name", name}, {"text", text}, {"self", self}});
+        while (items_.size() > 30)
+            items_.pop_front();
+        Write();
+    }
+
+    void Clear()
+    {
+        Init();
+        items_.clear();
+        reset_++;
+        Write();
+    }
+
+private:
+    void Write()
+    {
+        json arr = json::array();
+        for (auto& it : items_)
+            arr.push_back(it);
+        std::string text = json{{"reset", reset_}, {"items", arr}}.dump();
+        os_quick_write_utf8_file_safe(ConfigFilePath("overlay/comments.json").c_str(), text.c_str(), text.size(),
+                                      false, "tmp", nullptr);
+    }
+
+    bool inited_ = false;
+    int64_t nextId_ = 1;
+    int64_t reset_ = 0;
+    std::deque<json> items_;
+};
+
 // ---- 見た目 ----
 
 void StyleToggle(QPushButton* btn)
@@ -1518,6 +1616,16 @@ public:
         openYoutubeBtn_->setContextMenuPolicy(Qt::CustomContextMenu);
         linkRow->addWidget(openYoutubeBtn_);
         linkRow->addStretch(1);
+        auto overlayBtn = new QPushButton(U("画面表示"), this);
+        overlayBtn->setToolTip(U("配信画面にコメントを出すためのファイルの場所をコピーします"));
+        linkRow->addWidget(overlayBtn);
+        connect(overlayBtn, &QPushButton::clicked, this, [this]() {
+            Overlay::Get().Init();
+            QString path = QString::fromStdString(Overlay::Get().HtmlPath());
+            path.replace('/', '\\');
+            QGuiApplication::clipboard()->setText(path);
+            SetStatus(U("画面表示用ファイルの場所をコピーしました。ブラウザソースの「ローカルファイル」に貼ってください"));
+        });
         layout->addLayout(linkRow);
         connect(openNicoBtn_, &QPushButton::clicked, this, [this]() {
             if (!g_programId.empty())
@@ -1618,6 +1726,7 @@ public:
         connect(clearBtn, &QPushButton::clicked, this, [this]() {
             log_->clear();
             Tts::Get().Clear();
+            Overlay::Get().Clear();
         });
         connect(twitchLoginBtn_, &QPushButton::clicked, this, [this]() { TwitchLoginOrLogout(); });
         connect(twitchEdit_, &QLineEdit::editingFinished, this, [this]() {
@@ -1645,6 +1754,7 @@ public:
         StartTwitch();
         SetYtAuth(LoadYtAuth());
         StartYoutube();
+        Overlay::Get().Init();
     }
 
     void AddComment(const Comment& c)
@@ -1681,6 +1791,19 @@ public:
             line = U("<span style='color:#f1fa8c; font-weight:bold;'>【放送者】") + text + U("</span>");
             break;
         }
+        // 配信画面用（リスナーと自分のコメントだけ。ギフト・お知らせは出さない）
+        if (c.kind == Comment::Kind::Chat || c.kind == Comment::Kind::Operator) {
+            std::string platform = c.platform == Comment::Platform::Twitch    ? "twitch"
+                                   : c.platform == Comment::Platform::Youtube ? "youtube"
+                                                                              : "nico";
+            std::string name = c.name;
+            if (c.kind == Comment::Kind::Operator && name.empty())
+                name = "放送者";
+            else if (name.empty())
+                name = c.user.empty() ? std::string("匿名") : QString::fromStdString(c.user).left(10).toStdString();
+            Overlay::Get().Add(platform, name, c.content, c.self || c.kind == Comment::Kind::Operator);
+        }
+
         // 届いた時刻を末尾に小さく付ける（読み上げには含めない）
         const QString time = QTime::currentTime().toString("HH:mm");
         Append(tag + line + U(" <span style='color:#6272a4; font-size:small;'>") + time + U("</span>"));
