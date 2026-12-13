@@ -1100,6 +1100,9 @@ public:
         readOperatorBox_->setToolTip(U("放送者コメントや、ここから Twitch に送ったコメントも読み上げます"));
         row2->addWidget(readOperatorBox_);
         row2->addStretch(1);
+        auto clearBtn = new QPushButton(U("クリア"), this);
+        clearBtn->setToolTip(U("表示中のコメントと、読み上げ待ちのコメントを消します"));
+        row2->addWidget(clearBtn);
         layout->addLayout(row2);
 
         statusLabel_ = new QLabel(this);
@@ -1188,6 +1191,10 @@ public:
                             settings_.volume);
         });
         connect(refreshBtn, &QPushButton::clicked, this, [this]() { LoadSpeakers(); });
+        connect(clearBtn, &QPushButton::clicked, this, [this]() {
+            log_->clear();
+            Tts::Get().Clear();
+        });
         connect(twitchLoginBtn_, &QPushButton::clicked, this, [this]() { TwitchLoginOrLogout(); });
         connect(twitchEdit_, &QLineEdit::editingFinished, this, [this]() {
             std::string channel = NormalizeTwitchChannel(twitchEdit_->text());
@@ -1246,7 +1253,7 @@ public:
             break;
         }
         // 届いた時刻を末尾に小さく付ける（読み上げには含めない）
-        const QString time = QTime::currentTime().toString("HH:mm:ss");
+        const QString time = QTime::currentTime().toString("HH:mm");
         Append(tag + line + U(" <span style='color:#6272a4; font-size:small;'>") + time + U("</span>"));
 
         const bool mine = c.self || c.kind == Comment::Kind::Operator;
