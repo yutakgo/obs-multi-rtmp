@@ -100,6 +100,7 @@ struct CommentSettings {
     bool alertVoice = true;
     bool overlayBadge = true;
     std::string overlaySelfName = "ずんだ";
+    std::string overlayTheme = "neon";
 };
 
 CommentSettings LoadSettings()
@@ -122,6 +123,7 @@ CommentSettings LoadSettings()
             s.alertVoice = j.value("alertVoice", true);
             s.overlayBadge = j.value("overlayBadge", true);
             s.overlaySelfName = j.value("overlaySelfName", std::string("ずんだ"));
+            s.overlayTheme = j.value("overlayTheme", std::string("neon"));
         }
     }
     return s;
@@ -131,7 +133,7 @@ void SaveSettings(const CommentSettings& s)
 {
     EnsureConfigDir();
     std::string text = json{{"readAloud", s.readAloud}, {"speaker", s.speaker}, {"speed", s.speed}, {"volume", s.volume}, {"readOperator", s.readOperator}, {"twitchChannel", s.twitchChannel},
-                            {"twitchClientId", s.twitchClientId}, {"postTarget2", s.postTarget}, {"youtubeUrl", s.youtubeUrl}, {"alertVoice", s.alertVoice}, {"overlayBadge", s.overlayBadge}, {"overlaySelfName", s.overlaySelfName}}.dump(2);
+                            {"twitchClientId", s.twitchClientId}, {"postTarget2", s.postTarget}, {"youtubeUrl", s.youtubeUrl}, {"alertVoice", s.alertVoice}, {"overlayBadge", s.overlayBadge}, {"overlaySelfName", s.overlaySelfName}, {"overlayTheme", s.overlayTheme}}.dump(2);
     os_quick_write_utf8_file(ConfigFilePath(kSettingsFile).c_str(), text.c_str(), text.size(), false);
 }
 
@@ -1381,6 +1383,7 @@ async function tick(){
   const d=await (await fetch('comments.json?t='+Date.now(),{cache:'no-store'})).json();
   if(d.reset!==reset){reset=d.reset;list.innerHTML='';last=-1;shown.clear();}
   document.body.classList.toggle('nobadge',d.badge===false);
+  if(!P.get('theme'))document.body.classList.toggle('mono',d.theme==='mono');
   for(const c of d.items){
    if(c.id<=last){const o=shown.get(c.id);if(o){const n=o.querySelector('.n');if(n&&n.textContent!==c.name)n.textContent=c.name;}continue;}
    last=c.id;
@@ -1436,6 +1439,13 @@ public:
             Write();
     }
 
+    void SetTheme(const std::string& theme)
+    {
+        theme_ = theme;
+        if (inited_)
+            Write();
+    }
+
     void SetBadge(bool on)
     {
         badge_ = on;
@@ -1460,7 +1470,7 @@ private:
                 it["name"] = selfName_;
             arr.push_back(it);
         }
-        std::string text = json{{"reset", reset_}, {"badge", badge_}, {"items", arr}}.dump();
+        std::string text = json{{"reset", reset_}, {"badge", badge_}, {"theme", theme_}, {"items", arr}}.dump();
         os_quick_write_utf8_file_safe(ConfigFilePath("overlay/comments.json").c_str(), text.c_str(), text.size(),
                                       false, "tmp", nullptr);
     }
@@ -1470,6 +1480,7 @@ private:
     int64_t reset_ = 0;
     bool badge_ = true;
     std::string selfName_;
+    std::string theme_ = "neon";
     std::deque<json> items_;
 };
 
@@ -1676,6 +1687,18 @@ public:
         selfNameEdit_->setPlaceholderText(U("空なら各配信先のアカウント名"));
         selfNameEdit_->setMaxLength(30);
         nameRow->addWidget(selfNameEdit_, 1);
+        auto themeBox = new QComboBox(this);
+        themeBox->addItem(U("ネオン"), QString("neon"));
+        themeBox->addItem(U("モノクロ"), QString("mono"));
+        themeBox->setCurrentIndex(settings_.overlayTheme == "mono" ? 1 : 0);
+        themeBox->setToolTip(U("配信画面のコメントの見た目"));
+        nameRow->addWidget(themeBox);
+        Overlay::Get().SetTheme(settings_.overlayTheme);
+        connect(themeBox, qOverload<int>(&QComboBox::currentIndexChanged), this, [this, themeBox](int index) {
+            settings_.overlayTheme = themeBox->itemData(index).toString().toStdString();
+            SaveSettings(settings_);
+            Overlay::Get().SetTheme(settings_.overlayTheme);
+        });
         layout->addLayout(nameRow);
         Overlay::Get().SetSelfName(settings_.overlaySelfName);
         connect(selfNameEdit_, &QLineEdit::editingFinished, this, [this]() {
