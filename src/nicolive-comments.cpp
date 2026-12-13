@@ -1976,9 +1976,24 @@ public:
                                       "&scope=" + nicolive::UrlEncode(kYoutubeScope));
             auto j = json::parse(start.body, nullptr, false);
             if (start.status != 200 || !j.is_object() || !j.contains("device_code")) {
+                std::string code = j.is_object() ? j.value("error", "") : std::string();
+                std::string desc = j.is_object() ? j.value("error_description", "") : std::string();
                 std::string why = !start.error.empty() ? start.error : "HTTP " + std::to_string(start.status);
-                finish(false, U("ログインを始められませんでした。Client ID を確かめてください（") +
-                                  QString::fromStdString(why) + U("）"));
+                if (!code.empty())
+                    why += " " + code + (desc.empty() ? "" : "：" + desc);
+                QString hint;
+                if (code == "invalid_client" || code == "unauthorized_client") {
+                    // Client ID が違う／まだ有効になっていない。次に押したときに入れ直せるようにする
+                    YoutubeAuth cleared;
+                    SetYtAuth(cleared);
+                    SaveYtAuth(cleared);
+                    hint = U("Client ID が違うか、作ったばかりでまだ有効になっていません。数分おいてから、もう一度「ログイン」で入れ直してください");
+                } else if (code == "invalid_scope") {
+                    hint = U("このクライアントでは YouTube の権限を頼めませんでした。クライアントの種類が「テレビと入力が限られたデバイス」か確かめてください");
+                } else {
+                    hint = U("ログインを始められませんでした");
+                }
+                finish(false, hint + U("（") + QString::fromStdString(why) + U("）"));
                 return;
             }
             std::string deviceCode = j.value("device_code", "");
