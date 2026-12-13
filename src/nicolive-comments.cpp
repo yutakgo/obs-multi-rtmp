@@ -12,6 +12,8 @@
 #include <QMenu>
 #include <QToolButton>
 #include <QUrl>
+#include <QClipboard>
+#include <QGuiApplication>
 #include <QPlainTextEdit>
 #include <QGraphicsDropShadowEffect>
 #include <QPointer>
@@ -91,7 +93,7 @@ struct CommentSettings {
     bool readOperator = false;
     std::string twitchChannel;
     std::string twitchClientId;
-    int postTarget = 0; // 0=ニコ生 1=Twitch 2=両方
+    int postTarget = 0; // 0=ニコ生 1=Twitch 2=YouTube 3=すべて
     std::string youtubeUrl;
     bool alertVoice = true;
 };
@@ -111,7 +113,7 @@ CommentSettings LoadSettings()
             s.readOperator = j.value("readOperator", false);
             s.twitchChannel = j.value("twitchChannel", "");
             s.twitchClientId = j.value("twitchClientId", "");
-            s.postTarget = j.value("postTarget", 0);
+            s.postTarget = j.value("postTarget2", 0);
             s.youtubeUrl = j.value("youtubeUrl", "");
             s.alertVoice = j.value("alertVoice", true);
         }
@@ -123,7 +125,7 @@ void SaveSettings(const CommentSettings& s)
 {
     EnsureConfigDir();
     std::string text = json{{"readAloud", s.readAloud}, {"speaker", s.speaker}, {"speed", s.speed}, {"volume", s.volume}, {"readOperator", s.readOperator}, {"twitchChannel", s.twitchChannel},
-                            {"twitchClientId", s.twitchClientId}, {"postTarget", s.postTarget}, {"youtubeUrl", s.youtubeUrl}, {"alertVoice", s.alertVoice}}.dump(2);
+                            {"twitchClientId", s.twitchClientId}, {"postTarget2", s.postTarget}, {"youtubeUrl", s.youtubeUrl}, {"alertVoice", s.alertVoice}}.dump(2);
     os_quick_write_utf8_file(ConfigFilePath(kSettingsFile).c_str(), text.c_str(), text.size(), false);
 }
 
@@ -249,7 +251,7 @@ private:
 
 struct Comment {
     enum class Kind { Chat, Notice, Gift, Operator };
-    enum class Platform { Nico, Twitch };
+    enum class Platform { Nico, Twitch, Youtube };
     Kind kind = Kind::Chat;
     Platform platform = Platform::Nico;
     bool self = false; // 自分が送ったもの
@@ -1019,6 +1021,327 @@ std::string NormalizeTwitchChannel(QString text)
     return out;
 }
 
+// ---- YouTube ライブチャット（公式 API。OAuth はテレビ・入力制限デバイス向けの方式） ----
+
+struct YoutubeAuth {
+    std::string clientId;
+    std::string clientSecret;
+    std::string access;
+    std::string refresh;
+    int64_t expiresAt = 0;
+};
+
+const char* kYoutubeTokenFile = "youtube-token.bin";
+const char* kYoutubeScope = "https://www.googleapis.com/auth/youtube.force-ssl";
+std::mutex g_ytAuthMutex;
+YoutubeAuth g_ytAuth;
+
+YoutubeAuth GetYtAuth()
+{
+    std::lock_guard<std::mutex> lock(g_ytAuthMutex);
+    return g_ytAuth;
+}
+
+void SetYtAuth(const YoutubeAuth& a)
+{
+    std::lock_guard<std::mutex> lock(g_ytAuthMutex);
+    g_ytAuth = a;
+}
+
+void SaveYtAuth(const YoutubeAuth& a)
+{
+    EnsureConfigDir();
+    std::string text = json{{"clientId", a.clientId},
+                            {"clientSecret", a.clientSecret},
+                            {"access", a.access},
+                            {"refresh", a.refresh},
+                            {"expiresAt", a.expiresAt}}
+                           .dump();
+    nicolive::SaveProtectedFile(ConfigFilePath(kYoutubeTokenFile), text);
+}
+
+YoutubeAuth LoadYtAuth()
+{
+    YoutubeAuth a;
+    auto j = json::parse(nicolive::LoadProtectedFile(ConfigFilePath(kYoutubeTokenFile)), nullptr, false);
+    if (j.is_object()) {
+        a.clientId = j.value("clientId", "");
+        a.clientSecret = j.value("clientSecret", "");
+        a.access = j.value("access", "");
+        a.refresh = j.value("refresh", "");
+        a.expiresAt = j.value("expiresAt", (int64_t)0);
+    }
+    return a;
+}
+
+// アクセストークンが切れかけていたら更新する。使えるなら true
+bool EnsureYtToken(YoutubeAuth& a, std::string& error)
+{
+    if (a.refresh.empty()) {
+        error = "ログインしていません";
+        return false;
+    }
+    if (!a.access.empty() && a.expiresAt - (int64_t)time(nullptr) > 120)
+        return true;
+    auto r = PostForm("https://oauth2.googleapis.com/token",
+                      "grant_type=refresh_token&refresh_token=" + nicolive::UrlEncode(a.refresh) +
+                          "&client_id=" + nicolive::UrlEncode(a.clientId) +
+                          "&client_secret=" + nicolive::UrlEncode(a.clientSecret));
+    auto j = json::parse(r.body, nullptr, false);
+    if (r.status != 200 || !j.is_object() || !j.contains("access_token")) {
+        error = r.status == 400 || r.status == 401 ? "ログインの期限が切れました。ログインし直してください"
+                                                   : (!r.error.empty() ? r.error : "HTTP " + std::to_string(r.status));
+        return false;
+    }
+    a.access = j.value("access_token", "");
+    a.expiresAt = (int64_t)time(nullptr) + j.value("expires_in", 3600);
+    if (j.contains("refresh_token"))
+        a.refresh = j.value("refresh_token", a.refresh);
+    SaveYtAuth(a);
+    SetYtAuth(a);
+    return true;
+}
+
+nicolive::HttpResult YtGet(const std::string& url, const std::string& access)
+{
+    nicolive::HttpOptions o;
+    o.headers = {{"Authorization", "Bearer " + access}, {"Accept", "application/json"}};
+    return nicolive::HttpFetch(url, o);
+}
+
+std::string YtErrorReason(const std::string& body)
+{
+    auto j = json::parse(body, nullptr, false);
+    if (!j.is_object() || !j.contains("error") || !j["error"].is_object())
+        return {};
+    auto& e = j["error"];
+    if (e.contains("errors") && e["errors"].is_array() && !e["errors"].empty() && e["errors"][0].is_object())
+        return e["errors"][0].value("reason", "");
+    return e.value("status", "");
+}
+
+struct YoutubeSession {
+    std::atomic<bool> stop{false};
+    std::atomic<bool> authed{false};
+    int gen = 0;
+    std::mutex mutex;
+    std::string liveChatId; // mutex で守る
+};
+
+void EmitYoutubeComment(int gen, Comment c);
+void EmitYoutubeStatus(int gen, QString text);
+
+// JSON 配列として少しずつ届く応答から、要素（オブジェクト）を 1 つずつ取り出す
+class JsonArrayStream {
+public:
+    template<class F> void Feed(const char* data, size_t size, F&& onObject)
+    {
+        for (size_t i = 0; i < size; i++) {
+            char ch = data[i];
+            if (depth_ == 0) {
+                if (ch == '{') {
+                    depth_ = 1;
+                    cur_.assign(1, ch);
+                    inString_ = escape_ = false;
+                }
+                continue;
+            }
+            cur_ += ch;
+            if (inString_) {
+                if (escape_)
+                    escape_ = false;
+                else if (ch == '\\')
+                    escape_ = true;
+                else if (ch == '"')
+                    inString_ = false;
+                continue;
+            }
+            if (ch == '"')
+                inString_ = true;
+            else if (ch == '{')
+                depth_++;
+            else if (ch == '}' && --depth_ == 0)
+                onObject(cur_);
+        }
+    }
+
+private:
+    std::string cur_;
+    int depth_ = 0;
+    bool inString_ = false;
+    bool escape_ = false;
+};
+
+void HandleYoutubeItem(const std::shared_ptr<YoutubeSession>& s, const json& item)
+{
+    if (!item.is_object())
+        return;
+    auto snippet = item.value("snippet", json::object());
+    auto author = item.value("authorDetails", json::object());
+    std::string type = snippet.value("type", "");
+    std::string message = snippet.value("displayMessage", "");
+
+    Comment c;
+    c.platform = Comment::Platform::Youtube;
+    c.name = author.value("displayName", "");
+    c.self = author.value("isChatOwner", false);
+    if (type == "textMessageEvent") {
+        c.kind = Comment::Kind::Chat;
+        c.content = message;
+    } else if (type == "superChatEvent" || type == "superStickerEvent") {
+        c.kind = Comment::Kind::Gift;
+        auto details = snippet.value(type == "superChatEvent" ? "superChatDetails" : "superStickerDetails",
+                                     json::object());
+        std::string amount = details.value("amountDisplayString", "");
+        c.content = c.name + " さんのスーパーチャット（" + amount + "）";
+        std::string comment = details.value("userComment", "");
+        if (!comment.empty())
+            c.content += " " + comment;
+    } else if (!message.empty()) {
+        c.kind = Comment::Kind::Notice;
+        c.name = "YouTube";
+        c.content = message;
+    } else {
+        return;
+    }
+    if (c.content.empty())
+        return;
+    EmitYoutubeComment(s->gen, std::move(c));
+}
+
+void RunYoutube(std::shared_ptr<YoutubeSession> s)
+{
+    while (!s->stop) {
+        YoutubeAuth auth = GetYtAuth();
+        std::string error;
+        if (!EnsureYtToken(auth, error)) {
+            EmitYoutubeStatus(s->gen, U("YouTube：") + QString::fromStdString(error));
+            return;
+        }
+
+        // 今配信中のライブ（自分のチャンネル）を探す
+        auto r = YtGet("https://www.googleapis.com/youtube/v3/liveBroadcasts?part=snippet&broadcastStatus=active"
+                       "&broadcastType=all&maxResults=5",
+                       auth.access);
+        std::string chatId;
+        if (r.status == 200) {
+            auto j = json::parse(r.body, nullptr, false);
+            if (j.is_object() && j.contains("items") && j["items"].is_array()) {
+                for (auto& it : j["items"]) {
+                    if (!it.is_object())
+                        continue;
+                    chatId = it.value("snippet", json::object()).value("liveChatId", "");
+                    if (!chatId.empty())
+                        break;
+                }
+            }
+        } else {
+            std::string reason = YtErrorReason(r.body);
+            EmitYoutubeStatus(s->gen, U("YouTube：ライブの確認に失敗しました（") +
+                                          QString::fromStdString(reason.empty() ? "HTTP " + std::to_string(r.status)
+                                                                                : reason) +
+                                          U("）"));
+            SleepWhile(s->stop, reason == "quotaExceeded" ? 600 : 60);
+            continue;
+        }
+        if (chatId.empty()) {
+            s->authed = true;
+            EmitYoutubeStatus(s->gen, U("YouTube：配信中のライブはありません（1分ごとに確認）"));
+            SleepWhile(s->stop, 60);
+            continue;
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(s->mutex);
+            s->liveChatId = chatId;
+        }
+        s->authed = true;
+        EmitYoutubeStatus(s->gen, U("YouTube：コメントを受信中"));
+
+        // コメントを受け取り続ける（1 回の接続は 10 秒ほどで切れるので、nextPageToken でつなぎ直す）
+        std::string pageToken;
+        bool first = true;
+        bool ended = false;
+        int failures = 0;
+        while (!s->stop && !ended) {
+            if (!EnsureYtToken(auth, error)) {
+                EmitYoutubeStatus(s->gen, U("YouTube：") + QString::fromStdString(error));
+                s->authed = false;
+                return;
+            }
+            const auto started = std::chrono::steady_clock::now();
+            std::string url = "https://youtube.googleapis.com/youtube/v3/liveChat/messages/stream?liveChatId=" +
+                              nicolive::UrlEncode(chatId) + "&part=snippet,authorDetails&maxResults=200";
+            if (!pageToken.empty())
+                url += "&pageToken=" + nicolive::UrlEncode(pageToken);
+
+            JsonArrayStream parser;
+            nicolive::HttpOptions o;
+            o.headers = {{"Authorization", "Bearer " + auth.access}, {"Accept", "application/json"}};
+            o.receiveTimeoutMs = 40000;
+            const bool skipHistory = first; // 最初の応答は過去分なので表示しない
+            o.onData = [&](const char* d, size_t n) {
+                parser.Feed(d, n, [&](const std::string& text) {
+                    auto j = json::parse(text, nullptr, false);
+                    if (!j.is_object())
+                        return;
+                    if (j.contains("nextPageToken") && j["nextPageToken"].is_string())
+                        pageToken = j["nextPageToken"].get<std::string>();
+                    if (j.contains("offlineAt"))
+                        ended = true;
+                    if (!skipHistory && j.contains("items") && j["items"].is_array()) {
+                        for (auto& item : j["items"])
+                            HandleYoutubeItem(s, item);
+                    }
+                });
+                return !s->stop;
+            };
+            auto res = nicolive::HttpFetch(url, o);
+            first = false;
+            if (s->stop)
+                break;
+            if (res.status >= 400) {
+                std::string reason = YtErrorReason(res.body);
+                if (reason == "liveChatEnded" || reason == "liveChatNotFound" || res.status == 404) {
+                    ended = true;
+                    break;
+                }
+                failures++;
+                EmitYoutubeStatus(s->gen, U("YouTube：コメントの受信に失敗しました（") +
+                                              QString::fromStdString(reason.empty() ? "HTTP " + std::to_string(res.status)
+                                                                                    : reason) +
+                                              U("）"));
+                SleepWhile(s->stop, reason == "quotaExceeded" ? 600 : (std::min)(failures * 5, 60));
+                continue;
+            }
+            if (failures) {
+                failures = 0;
+                EmitYoutubeStatus(s->gen, U("YouTube：コメントを受信中"));
+            }
+            // すぐ切れたときに呼びすぎないよう、1 回あたり最低 5 秒あける（クォータ節約）
+            auto elapsed = std::chrono::steady_clock::now() - started;
+            if (elapsed < std::chrono::seconds(5))
+                std::this_thread::sleep_for(std::chrono::seconds(5) - elapsed);
+        }
+        {
+            std::lock_guard<std::mutex> lock(s->mutex);
+            s->liveChatId.clear();
+        }
+        if (ended && !s->stop) {
+            EmitYoutubeStatus(s->gen, U("YouTube：ライブが終わりました"));
+            SleepWhile(s->stop, 30);
+        }
+    }
+}
+
+std::string YoutubeChatId(const std::shared_ptr<YoutubeSession>& s)
+{
+    if (!s)
+        return {};
+    std::lock_guard<std::mutex> lock(s->mutex);
+    return s->liveChatId;
+}
+
 // ---- 見た目 ----
 
 void StyleToggle(QPushButton* btn)
@@ -1066,6 +1389,8 @@ std::string g_viewUri;
 std::string g_session_cookie;
 int g_twitchGen = 0;
 std::shared_ptr<TwitchSession> g_twitch;
+int g_ytGen = 0;
+std::shared_ptr<YoutubeSession> g_youtube;
 
 class CommentDock : public QWidget {
 public:
@@ -1155,6 +1480,29 @@ public:
         twitchStatus_->setStyleSheet("color: #a9b1d6;");
         layout->addWidget(twitchStatus_);
 
+        auto ytRow = new QHBoxLayout();
+        ytRow->addWidget(new QLabel(U("YouTube"), this));
+        ytStatus_ = new QLabel(this);
+        ytStatus_->setStyleSheet("color: #a9b1d6;");
+        ytStatus_->setWordWrap(true);
+        ytRow->addWidget(ytStatus_, 1);
+        ytLoginBtn_ = new QPushButton(U("ログイン"), this);
+        ytLoginBtn_->setToolTip(U("YouTube にログインして、コメントの受信と投稿をできるようにします"));
+        ytRow->addWidget(ytLoginBtn_);
+        ytMenuBtn_ = new QToolButton(this);
+        ytMenuBtn_->setText(U("…"));
+        ytMenuBtn_->setToolTip(U("YouTube のアカウント"));
+        ytMenuBtn_->setPopupMode(QToolButton::InstantPopup);
+        auto ytMenu = new QMenu(ytMenuBtn_);
+        auto ytReconnect = ytMenu->addAction(U("ライブを探し直す"));
+        auto ytLogout = ytMenu->addAction(U("YouTube からログアウト…"));
+        ytMenuBtn_->setMenu(ytMenu);
+        ytRow->addWidget(ytMenuBtn_);
+        layout->addLayout(ytRow);
+        connect(ytLoginBtn_, &QPushButton::clicked, this, [this]() { YoutubeLogin(); });
+        connect(ytReconnect, &QAction::triggered, this, [this]() { StartYoutube(); });
+        connect(ytLogout, &QAction::triggered, this, [this]() { YoutubeLogout(); });
+
         auto linkRow = new QHBoxLayout();
         linkRow->addWidget(new QLabel(U("配信ページ"), this));
         openNicoBtn_ = new QPushButton(U("ニコ生"), this);
@@ -1203,8 +1551,9 @@ public:
         postTarget_ = new QComboBox(this);
         postTarget_->addItem(U("ニコ生"));
         postTarget_->addItem(U("Twitch"));
-        postTarget_->addItem(U("両方"));
-        postTarget_->setCurrentIndex(settings_.postTarget >= 0 && settings_.postTarget <= 2 ? settings_.postTarget : 0);
+        postTarget_->addItem(U("YouTube"));
+        postTarget_->addItem(U("すべて"));
+        postTarget_->setCurrentIndex(settings_.postTarget >= 0 && settings_.postTarget <= 3 ? settings_.postTarget : 0);
         postTarget_->setToolTip(U("送り先（ニコ生は放送者コメントになります）"));
         postRow->addWidget(postTarget_);
         postEdit_->setPlaceholderText(U("コメントを送る（Enter で送信）"));
@@ -1292,6 +1641,8 @@ public:
         UpdateTwitchLoginBtn();
         LoadSpeakers();
         StartTwitch();
+        SetYtAuth(LoadYtAuth());
+        StartYoutube();
     }
 
     void AddComment(const Comment& c)
@@ -1299,6 +1650,8 @@ public:
         QString text = QString::fromStdString(c.content).toHtmlEscaped();
         QString tag = c.platform == Comment::Platform::Twitch
                           ? U("<span style='color:#9146ff; font-weight:bold;'>Tw</span> ")
+                      : c.platform == Comment::Platform::Youtube
+                          ? U("<span style='color:#ff4e45; font-weight:bold;'>YT</span> ")
                           : U("<span style='color:#6272a4;'>ニコ</span> ");
         QString line;
         switch (c.kind) {
@@ -1398,7 +1751,8 @@ public:
         const int target = postTarget_->currentIndex();
         const bool nico = !g_programId.empty() && !g_session_cookie.empty();
         const bool twitch = g_twitch && g_twitch->authed;
-        const bool can = target == 0 ? nico : target == 1 ? twitch : (nico || twitch);
+        const bool youtube = !YoutubeChatId(g_youtube).empty();
+        const bool can = target == 0 ? nico : target == 1 ? twitch : target == 2 ? youtube : (nico || twitch || youtube);
         postEdit_->setEnabled(can);
         postBtn_->setEnabled(can && !posting_);
         openNicoBtn_->setEnabled(!g_programId.empty());
@@ -1424,12 +1778,15 @@ private:
         if (text.isEmpty() || posting_)
             return;
         const int target = postTarget_->currentIndex();
-        const bool toNico = (target == 0 || target == 2) && !g_programId.empty() && !g_session_cookie.empty();
-        const bool toTwitch = (target == 1 || target == 2) && g_twitch && g_twitch->authed;
-        if (!toNico && !toTwitch)
+        const bool toNico = (target == 0 || target == 3) && !g_programId.empty() && !g_session_cookie.empty();
+        const bool toTwitch = (target == 1 || target == 3) && g_twitch && g_twitch->authed;
+        const std::string ytChat = (target == 2 || target == 3) ? YoutubeChatId(g_youtube) : std::string();
+        if (!toNico && !toTwitch && ytChat.empty())
             return;
 
         QStringList results;
+        if (!ytChat.empty())
+            PostYoutube(ytChat, text.toStdString());
         if (toTwitch) {
             std::string error;
             if (TwitchSend(g_twitch, text.toStdString(), error)) {
@@ -1499,6 +1856,189 @@ private:
         return true;
     }
 
+public:
+    // ---- YouTube ----
+
+    void SetYoutubeStatus(const QString& text)
+    {
+        ytStatus_->setText(text);
+        const bool loggedIn = !GetYtAuth().refresh.empty();
+        ytLoginBtn_->setVisible(!loggedIn);
+        ytMenuBtn_->setVisible(loggedIn);
+    }
+
+    void StartYoutube()
+    {
+        if (g_youtube)
+            g_youtube->stop = true;
+        g_youtube.reset();
+        ++g_ytGen;
+        if (GetYtAuth().refresh.empty()) {
+            SetYoutubeStatus(U("未接続（ログインすると受信・投稿できます）"));
+            return;
+        }
+        auto s = std::make_shared<YoutubeSession>();
+        s->gen = g_ytGen;
+        g_youtube = s;
+        SetYoutubeStatus(U("YouTube：接続しています…"));
+        std::thread(RunYoutube, s).detach();
+    }
+
+    void YoutubeLogout()
+    {
+        if (QMessageBox::question(this, U("YouTube"), U("YouTube のログインを解除しますか？")) != QMessageBox::Yes)
+            return;
+        YoutubeAuth keep = GetYtAuth();
+        YoutubeAuth cleared;
+        cleared.clientId = keep.clientId;
+        cleared.clientSecret = keep.clientSecret;
+        SetYtAuth(cleared);
+        SaveYtAuth(cleared);
+        StartYoutube();
+    }
+
+    void PostYoutube(const std::string& chatId, const std::string& text)
+    {
+        QPointer<CommentDock> self(this);
+        std::thread([self, chatId, text]() {
+            YoutubeAuth auth = GetYtAuth();
+            std::string error;
+            bool ok = false;
+            if (EnsureYtToken(auth, error)) {
+                std::string body =
+                    json{{"snippet",
+                          {{"liveChatId", chatId},
+                           {"type", "textMessageEvent"},
+                           {"textMessageDetails", {{"messageText", text}}}}}}
+                        .dump();
+                nicolive::HttpOptions o;
+                o.method = "POST";
+                o.headers = {{"Authorization", "Bearer " + auth.access},
+                             {"Content-Type", "application/json"},
+                             {"Accept", "application/json"}};
+                o.body = &body;
+                auto r = nicolive::HttpFetch("https://www.googleapis.com/youtube/v3/liveChat/messages?part=snippet", o);
+                ok = r.status == 200;
+                if (!ok) {
+                    std::string reason = YtErrorReason(r.body);
+                    error = !r.error.empty() ? r.error : reason.empty() ? "HTTP " + std::to_string(r.status) : reason;
+                }
+            }
+            GetGlobalService().RunInUIThread([self, ok, error]() {
+                if (!self)
+                    return;
+                // 自分の発言は YouTube から戻ってくるので、ここでは表示しない
+                self->SetStatus(ok ? U("YouTube に送りました")
+                                   : U("YouTube に送れませんでした（") + QString::fromStdString(error) + U("）"));
+            });
+        }).detach();
+    }
+
+    void YoutubeLogin()
+    {
+        YoutubeAuth a = GetYtAuth();
+        if (a.clientId.empty() || a.clientSecret.empty()) {
+            bool ok = false;
+            QString id = QInputDialog::getText(
+                this, U("YouTube の Client ID"),
+                U("Google Cloud で作った OAuth クライアント（種類：テレビと入力機能が制限されたデバイス）の\n"
+                  "クライアント ID を貼り付けてください。"),
+                QLineEdit::Normal, QString::fromStdString(a.clientId), &ok);
+            if (!ok || id.trimmed().isEmpty())
+                return;
+            QString secret = QInputDialog::getText(this, U("YouTube のクライアント シークレット"),
+                                                   U("同じクライアントの「クライアント シークレット」を貼り付けてください。"),
+                                                   QLineEdit::Password, QString(), &ok);
+            if (!ok || secret.trimmed().isEmpty())
+                return;
+            a.clientId = id.trimmed().toStdString();
+            a.clientSecret = secret.trimmed().toStdString();
+            SetYtAuth(a);
+            SaveYtAuth(a);
+        }
+
+        ytLoginBtn_->setEnabled(false);
+        SetYoutubeStatus(U("ログインの準備をしています…"));
+        QPointer<CommentDock> self(this);
+        std::thread([self, a]() {
+            auto finish = [self](bool ok, QString message) {
+                GetGlobalService().RunInUIThread([self, ok, message]() {
+                    if (!self)
+                        return;
+                    self->ytLoginBtn_->setEnabled(true);
+                    self->SetYoutubeStatus(message);
+                    if (ok)
+                        self->StartYoutube();
+                });
+            };
+            auto start = PostForm("https://oauth2.googleapis.com/device/code",
+                                  "client_id=" + nicolive::UrlEncode(a.clientId) +
+                                      "&scope=" + nicolive::UrlEncode(kYoutubeScope));
+            auto j = json::parse(start.body, nullptr, false);
+            if (start.status != 200 || !j.is_object() || !j.contains("device_code")) {
+                std::string why = !start.error.empty() ? start.error : "HTTP " + std::to_string(start.status);
+                finish(false, U("ログインを始められませんでした。Client ID を確かめてください（") +
+                                  QString::fromStdString(why) + U("）"));
+                return;
+            }
+            std::string deviceCode = j.value("device_code", "");
+            std::string userCode = j.value("user_code", "");
+            std::string uri = j.value("verification_url", j.value("verification_uri", ""));
+            int interval = j.value("interval", 5);
+            int expires = j.value("expires_in", 1800);
+
+            GetGlobalService().RunInUIThread([self, userCode, uri]() {
+                if (!self)
+                    return;
+                QGuiApplication::clipboard()->setText(QString::fromStdString(userCode));
+                self->SetYoutubeStatus(U("ブラウザでコード ") + QString::fromStdString(userCode) +
+                                       U(" を入れて許可してください（コードはコピー済み）"));
+                if (uri.rfind("https://", 0) == 0)
+                    QDesktopServices::openUrl(QUrl(QString::fromStdString(uri)));
+            });
+
+            const int64_t deadline = (int64_t)time(nullptr) + expires;
+            while ((int64_t)time(nullptr) < deadline) {
+                std::this_thread::sleep_for(std::chrono::seconds(interval));
+                auto r = PostForm("https://oauth2.googleapis.com/token",
+                                  "client_id=" + nicolive::UrlEncode(a.clientId) +
+                                      "&client_secret=" + nicolive::UrlEncode(a.clientSecret) +
+                                      "&device_code=" + nicolive::UrlEncode(deviceCode) +
+                                      "&grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code");
+                if (r.status == 200) {
+                    auto t = json::parse(r.body, nullptr, false);
+                    YoutubeAuth got = a;
+                    if (t.is_object()) {
+                        got.access = t.value("access_token", "");
+                        got.refresh = t.value("refresh_token", "");
+                        got.expiresAt = (int64_t)time(nullptr) + t.value("expires_in", 3600);
+                    }
+                    if (got.refresh.empty()) {
+                        finish(false, U("ログインの確認に失敗しました"));
+                        return;
+                    }
+                    SaveYtAuth(got);
+                    SetYtAuth(got);
+                    finish(true, U("ログインしました"));
+                    return;
+                }
+                if (r.body.find("authorization_pending") != std::string::npos)
+                    continue;
+                if (r.body.find("slow_down") != std::string::npos) {
+                    interval += 5;
+                    continue;
+                }
+                std::string why = r.body.find("access_denied") != std::string::npos
+                                      ? std::string("許可されませんでした")
+                                      : (!r.error.empty() ? r.error : "HTTP " + std::to_string(r.status));
+                finish(false, U("ログインできませんでした（") + QString::fromStdString(why) + U("）"));
+                return;
+            }
+            finish(false, U("時間切れになりました。もう一度「ログイン」を押してください"));
+        }).detach();
+    }
+
+private:
     void UpdateTwitchLoginBtn()
     {
         const bool loggedIn = !GetAuth().access.empty();
@@ -1686,6 +2226,9 @@ private:
     QPushButton* openTwitchBtn_ = nullptr;
     QPushButton* openYoutubeBtn_ = nullptr;
     QComboBox* postTarget_ = nullptr;
+    QLabel* ytStatus_ = nullptr;
+    QPushButton* ytLoginBtn_ = nullptr;
+    QToolButton* ytMenuBtn_ = nullptr;
     QLabel* twitchStatus_ = nullptr;
     QLineEdit* postEdit_ = nullptr;
     QPushButton* postBtn_ = nullptr;
@@ -1707,6 +2250,24 @@ void EmitStatus(int gen, QString text)
     GetGlobalService().RunInUIThread([gen, text]() {
         if (g_dock && gen == g_gen)
             g_dock->SetStatus(text);
+    });
+}
+
+void EmitYoutubeComment(int gen, Comment c)
+{
+    GetGlobalService().RunInUIThread([gen, c = std::move(c)]() {
+        if (g_dock && gen == g_ytGen)
+            g_dock->AddComment(c);
+    });
+}
+
+void EmitYoutubeStatus(int gen, QString text)
+{
+    GetGlobalService().RunInUIThread([gen, text]() {
+        if (g_dock && gen == g_ytGen) {
+            g_dock->SetYoutubeStatus(text);
+            g_dock->UpdatePostEnabled();
+        }
     });
 }
 
