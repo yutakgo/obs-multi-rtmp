@@ -16,6 +16,7 @@
 #include <QRegularExpression>
 #include <QScrollBar>
 #include <QStringList>
+#include <QTime>
 
 #include <algorithm>
 #include <atomic>
@@ -1244,7 +1245,9 @@ public:
             line = U("<span style='color:#f1fa8c; font-weight:bold;'>【放送者】") + text + U("</span>");
             break;
         }
-        Append(tag + line);
+        // 届いた時刻を末尾に小さく付ける（読み上げには含めない）
+        const QString time = QTime::currentTime().toString("HH:mm:ss");
+        Append(tag + line + U(" <span style='color:#6272a4; font-size:small;'>") + time + U("</span>"));
 
         const bool mine = c.self || c.kind == Comment::Kind::Operator;
         if (settings_.readAloud && (c.kind == Comment::Kind::Chat || c.kind == Comment::Kind::Operator) &&
