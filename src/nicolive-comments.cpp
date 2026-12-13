@@ -1759,6 +1759,16 @@ public:
 
     void AddComment(const Comment& c)
     {
+        // 自分が複数の配信先に同時に送ったコメントは、最初に届いた1回だけ表示する（読み上げ・配信画面も）
+        if (c.self || c.kind == Comment::Kind::Operator) {
+            const QString body = QString::fromStdString(c.content).simplified();
+            const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+            if (!body.isEmpty() && body == lastMineShown_ && nowMs - lastMineShownAt_ < 15000)
+                return;
+            lastMineShown_ = body;
+            lastMineShownAt_ = nowMs;
+        }
+
         QString text = QString::fromStdString(c.content).toHtmlEscaped();
         QString tag = c.platform == Comment::Platform::Twitch
                           ? U("<span style='color:#9146ff; font-weight:bold;'>Tw</span> ")
@@ -1797,8 +1807,8 @@ public:
                                    : c.platform == Comment::Platform::Youtube ? "youtube"
                                                                               : "nico";
             std::string name = c.name;
-            if (c.kind == Comment::Kind::Operator && name.empty())
-                name = "放送者";
+            if (c.self || c.kind == Comment::Kind::Operator)
+                name = "放送者"; // 配信先ごとにアカウント名が違うので、自分のコメントは名前をそろえる
             else if (name.empty())
                 name = c.user.empty() ? std::string("匿名") : QString::fromStdString(c.user).left(10).toStdString();
             Overlay::Get().Add(platform, name, c.content, c.self || c.kind == Comment::Kind::Operator);
@@ -2386,6 +2396,8 @@ private:
     bool loadingSpeakers_ = false;
     bool posting_ = false;
     QString lastMineText_;
+    QString lastMineShown_;
+    qint64 lastMineShownAt_ = 0;
     qint64 lastMineAt_ = 0;
 };
 
