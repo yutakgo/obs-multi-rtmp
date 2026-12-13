@@ -11,6 +11,7 @@
 #include <QLineEdit>
 #include <QMenu>
 #include <QToolButton>
+#include <QTimer>
 #include <QUrl>
 #include <QClipboard>
 #include <QGuiApplication>
@@ -1596,6 +1597,21 @@ public:
         auto clearBtn = new QPushButton(U("クリア"), this);
         clearBtn->setToolTip(U("表示中のコメントと、読み上げ待ちのコメントを消します"));
         row2->addWidget(clearBtn);
+        // テストコメント（配信先には送らず、このドックと配信画面の表示だけ）。押し間違えないよう「…」の中にしまう
+        auto testMenuBtn = new QToolButton(this);
+        testMenuBtn->setText(U("…"));
+        testMenuBtn->setToolTip(U("テストコメントなど"));
+        testMenuBtn->setPopupMode(QToolButton::InstantPopup);
+        auto testMenu = new QMenu(testMenuBtn);
+        auto testOne = testMenu->addAction(U("テストコメントを1件流す"));
+        auto testMany = testMenu->addAction(U("テストコメントを5件流す"));
+        testMenu->addSeparator();
+        testReadAction_ = testMenu->addAction(U("テストコメントも読み上げる"));
+        testReadAction_->setCheckable(true);
+        testMenuBtn->setMenu(testMenu);
+        row2->addWidget(testMenuBtn);
+        connect(testOne, &QAction::triggered, this, [this]() { PushTestComments(1); });
+        connect(testMany, &QAction::triggered, this, [this]() { PushTestComments(5); });
         layout->addLayout(row2);
 
         statusLabel_ = new QLabel(this);
@@ -1844,7 +1860,44 @@ public:
         Overlay::Get().Init();
     }
 
-    void AddComment(const Comment& c)
+    // テストコメントを流す（配信先には送らない。表示・配信画面・読み上げの確認用）
+    void PushTestComments(int count)
+    {
+        struct Sample {
+            Comment::Platform platform;
+            bool self;
+            const char* name;
+            const char* text;
+        };
+        static const Sample samples[] = {
+            {Comment::Platform::Nico, false, "テストさん", "こんばんは〜"},
+            {Comment::Platform::Twitch, false, "test_viewer", "テストコメントです"},
+            {Comment::Platform::Youtube, false, "テスト視聴者",
+             "長めのテストコメントです。折り返しや線の色の見え方を確認するために、少し長い文章を流しています"},
+            {Comment::Platform::Nico, true, "", "放送者のテストコメント"},
+            {Comment::Platform::Youtube, false, "テストさん", "8888888"},
+        };
+        const int n = (int)(sizeof(samples) / sizeof(samples[0]));
+        for (int i = 0; i < count; i++) {
+            const Sample& sm = samples[(testIndex_ + i) % n];
+            Comment c;
+            c.platform = sm.platform;
+            c.self = sm.self;
+            c.kind = sm.self ? Comment::Kind::Operator : Comment::Kind::Chat;
+            c.name = sm.name;
+            // 自分のコメントの重複よけに引っかからないよう、番号を付ける
+            c.content = sm.self ? std::string(sm.text) + " " + std::to_string(++testSerial_) : sm.text;
+            QPointer<CommentDock> self(this);
+            QTimer::singleShot(i * 900, this, [self, c]() {
+                if (self)
+                    self->AddComment(c, self->testReadAction_ && self->testReadAction_->isChecked());
+            });
+        }
+        testIndex_ = (testIndex_ + count) % n;
+        SetStatus(U("テストコメントを流しました（配信先には送っていません）"));
+    }
+
+    void AddComment(const Comment& c, bool canRead = true)
     {
         // 自分が複数の配信先に同時に送ったコメントは、最初に届いた1回だけ表示する（読み上げ・配信画面も）
         if (c.self || c.kind == Comment::Kind::Operator) {
@@ -1908,7 +1961,7 @@ public:
         Append(tag + line + U(" <span style='color:#6272a4; font-size:small;'>") + time + U("</span>"));
 
         const bool mine = c.self || c.kind == Comment::Kind::Operator;
-        if (settings_.readAloud && (c.kind == Comment::Kind::Chat || c.kind == Comment::Kind::Operator) &&
+        if (canRead && settings_.readAloud && (c.kind == Comment::Kind::Chat || c.kind == Comment::Kind::Operator) &&
             (!mine || settings_.readOperator)) {
             QString t = ReadText(c);
             // 自分が複数の配信先に同時に送ったコメントは、戻ってきた分を1回だけ読む
@@ -2479,6 +2532,9 @@ private:
     QLabel* ytStatus_ = nullptr;
     QPushButton* ytLoginBtn_ = nullptr;
     QToolButton* ytMenuBtn_ = nullptr;
+    QAction* testReadAction_ = nullptr;
+    int testIndex_ = 0;
+    int testSerial_ = 0;
     QLabel* twitchStatus_ = nullptr;
     QLineEdit* postEdit_ = nullptr;
     QPushButton* postBtn_ = nullptr;
