@@ -1360,9 +1360,9 @@ html,body{margin:0;background:transparent;overflow:hidden;font-family:"Noto Sans
 .c{position:relative;overflow:hidden;border-radius:10px;padding:8px 12px 8px 16px;color:#fff;
  background:linear-gradient(90deg,rgba(48,26,72,.86),rgba(24,24,42,.82) 55%,rgba(18,40,58,.74));
  font-size:var(--size,22px);line-height:1.45;word-break:break-word;animation:in .3s ease-out}
-.c::before{content:'';position:absolute;left:0;top:0;bottom:0;width:4px;background:linear-gradient(180deg,#ff79c6,#bd93f9 50%,#5aa9ff)}
+.c::before{content:'';position:absolute;left:0;top:0;bottom:0;width:4px;background:linear-gradient(180deg,#b13eba,#9354bd)}
 body.mono .c{background:rgba(18,20,28,.84)}
-body.mono .c::before{background:#3aa8ff}
+body.mono .c::before{background:#1fbeff}
 .c.out{animation:out .6s forwards}
 .b{display:inline-block;font-size:.6em;font-weight:bold;padding:1px 7px;border-radius:6px;margin-right:6px;vertical-align:middle}
 .nico{background:#d6d6d6;color:#1a1b26}.tw{background:#9146ff;color:#fff}.yt{background:#ff4e45;color:#fff}
