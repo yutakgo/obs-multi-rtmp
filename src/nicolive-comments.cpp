@@ -1032,7 +1032,8 @@ struct YoutubeAuth {
 };
 
 const char* kYoutubeTokenFile = "youtube-token.bin";
-const char* kYoutubeScope = "https://www.googleapis.com/auth/youtube.force-ssl";
+// デバイス方式では youtube.force-ssl が断られるので、同じくチャット投稿ができる youtube を頼む
+const char* kYoutubeScope = "https://www.googleapis.com/auth/youtube";
 std::mutex g_ytAuthMutex;
 YoutubeAuth g_ytAuth;
 
