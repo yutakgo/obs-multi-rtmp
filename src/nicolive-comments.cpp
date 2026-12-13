@@ -21,6 +21,7 @@
 #include <QScrollBar>
 #include <QStringList>
 #include <QTime>
+#include <QDateTime>
 
 #include <algorithm>
 #include <atomic>
@@ -1688,6 +1689,16 @@ public:
         if (settings_.readAloud && (c.kind == Comment::Kind::Chat || c.kind == Comment::Kind::Operator) &&
             (!mine || settings_.readOperator)) {
             QString t = ReadText(c);
+            // 自分が複数の配信先に同時に送ったコメントは、戻ってきた分を1回だけ読む
+            if (mine && !t.isEmpty()) {
+                const qint64 now = QDateTime::currentMSecsSinceEpoch();
+                if (t == lastMineText_ && now - lastMineAt_ < 15000)
+                    t.clear();
+                else {
+                    lastMineText_ = t;
+                    lastMineAt_ = now;
+                }
+            }
             if (!t.isEmpty())
                 Tts::Get().Push(t.toStdString(), settings_.speaker, settings_.speed, settings_.volume);
         }
@@ -2251,6 +2262,8 @@ private:
     QString ttsError_;
     bool loadingSpeakers_ = false;
     bool posting_ = false;
+    QString lastMineText_;
+    qint64 lastMineAt_ = 0;
 };
 
 void EmitComment(int gen, Comment c)
