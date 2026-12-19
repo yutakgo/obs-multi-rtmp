@@ -1540,6 +1540,93 @@ std::shared_ptr<TwitchSession> g_twitch;
 int g_ytGen = 0;
 std::shared_ptr<YoutubeSession> g_youtube;
 
+// 幅が足りないときに折り返して並べるレイアウト（ドックを細くしても使えるように）
+class FlowLayout : public QLayout {
+public:
+    explicit FlowLayout(int spacing = 6) : spacing_(spacing) { setContentsMargins(0, 0, 0, 0); }
+    ~FlowLayout() override
+    {
+        while (QLayoutItem* item = takeAt(0))
+            delete item;
+    }
+    void addItem(QLayoutItem* item) override { items_.append(item); }
+    int count() const override { return (int)items_.size(); }
+    QLayoutItem* itemAt(int index) const override
+    {
+        return index >= 0 && index < items_.size() ? items_[index] : nullptr;
+    }
+    QLayoutItem* takeAt(int index) override
+    {
+        return index >= 0 && index < items_.size() ? items_.takeAt(index) : nullptr;
+    }
+    Qt::Orientations expandingDirections() const override { return {}; }
+    bool hasHeightForWidth() const override { return true; }
+    int heightForWidth(int width) const override { return DoLayout(QRect(0, 0, width, 0), true); }
+    void setGeometry(const QRect& rect) override
+    {
+        QLayout::setGeometry(rect);
+        DoLayout(rect, false);
+    }
+    QSize sizeHint() const override
+    {
+        int w = 0, h = 0;
+        for (QLayoutItem* item : items_) {
+            if (item->isEmpty())
+                continue;
+            QSize sz = item->sizeHint();
+            w += sz.width() + (w > 0 ? spacing_ : 0);
+            h = (std::max)(h, sz.height());
+        }
+        return QSize(w, h);
+    }
+    QSize minimumSize() const override
+    {
+        QSize size;
+        for (QLayoutItem* item : items_)
+            if (!item->isEmpty())
+                size = size.expandedTo(item->minimumSize());
+        return size;
+    }
+
+private:
+    int DoLayout(const QRect& rect, bool testOnly) const
+    {
+        int y = rect.y();
+        QList<QLayoutItem*> line;
+        int lineWidth = 0, lineHeight = 0;
+        auto flush = [&]() {
+            int x = rect.x();
+            for (QLayoutItem* item : line) {
+                QSize sz = item->sizeHint();
+                if (!testOnly)
+                    item->setGeometry(QRect(QPoint(x, y + (lineHeight - sz.height()) / 2), sz));
+                x += sz.width() + spacing_;
+            }
+            if (!line.isEmpty())
+                y += lineHeight + spacing_;
+            line.clear();
+            lineWidth = 0;
+            lineHeight = 0;
+        };
+        for (QLayoutItem* item : items_) {
+            if (item->isEmpty())
+                continue;
+            QSize sz = item->sizeHint();
+            int need = lineWidth + (line.isEmpty() ? 0 : spacing_) + sz.width();
+            if (!line.isEmpty() && need > rect.width())
+                flush();
+            lineWidth += (line.isEmpty() ? 0 : spacing_) + sz.width();
+            lineHeight = (std::max)(lineHeight, sz.height());
+            line.append(item);
+        }
+        flush();
+        return (std::max)(0, y - spacing_ - rect.y());
+    }
+
+    QList<QLayoutItem*> items_;
+    int spacing_;
+};
+
 class CommentDock : public QWidget {
 public:
     CommentDock()
@@ -1555,7 +1642,7 @@ public:
         row->addWidget(readBtn_);
 
         speakerBox_ = new QComboBox(this);
-        speakerBox_->setMinimumContentsLength(10);
+        speakerBox_->setMinimumContentsLength(6);
         speakerBox_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
         speakerBox_->setToolTip(U("読み上げの声"));
         row->addWidget(speakerBox_, 1);
@@ -1574,7 +1661,7 @@ public:
         row->addWidget(refreshBtn);
         layout->addLayout(row);
 
-        auto row2 = new QHBoxLayout();
+        auto row2 = new FlowLayout();
         auto volLabel = new QLabel(U("音量"), this);
         row2->addWidget(volLabel);
         volumeBox_ = new QDoubleSpinBox(this);
@@ -1590,7 +1677,6 @@ public:
         readOperatorBox_ = new QCheckBox(U("自分のコメントも読む"), this);
         readOperatorBox_->setToolTip(U("放送者コメントや、ここから Twitch に送ったコメントも読み上げます"));
         row2->addWidget(readOperatorBox_);
-        row2->addStretch(1);
         alertBox_ = new QCheckBox(U("トラブルを声で"), this);
         alertBox_->setToolTip(U("同時配信が切れた・つながらない・再接続した、ニコ生の番組が終わった、などを声で知らせます"));
         row2->addWidget(alertBox_);
@@ -1641,6 +1727,7 @@ public:
 
         twitchStatus_ = new QLabel(this);
         twitchStatus_->setStyleSheet("color: #a9b1d6;");
+        twitchStatus_->setWordWrap(true);
         layout->addWidget(twitchStatus_);
 
         auto ytRow = new QHBoxLayout();
@@ -1666,7 +1753,7 @@ public:
         connect(ytReconnect, &QAction::triggered, this, [this]() { StartYoutube(); });
         connect(ytLogout, &QAction::triggered, this, [this]() { YoutubeLogout(); });
 
-        auto linkRow = new QHBoxLayout();
+        auto linkRow = new FlowLayout();
         linkRow->addWidget(new QLabel(U("配信ページ"), this));
         openNicoBtn_ = new QPushButton(U("ニコ生"), this);
         openNicoBtn_->setToolTip(U("放送中の番組ページを開きます"));
@@ -1678,7 +1765,6 @@ public:
         openYoutubeBtn_->setToolTip(U("YouTube のライブページを開きます（右クリックでチャンネルの URL を変更）"));
         openYoutubeBtn_->setContextMenuPolicy(Qt::CustomContextMenu);
         linkRow->addWidget(openYoutubeBtn_);
-        linkRow->addStretch(1);
         auto badgeBox = new QCheckBox(U("マーク"), this);
         badgeBox->setToolTip(U("配信画面のコメントの頭に、配信先のマーク（ニコ／Tw／YT）を付けます"));
         badgeBox->setChecked(settings_.overlayBadge);
